@@ -5,14 +5,18 @@
 所有金额保留原币种，需要比较时用 market.fx_rates() 折算 USD。
 """
 import csv
+import glob
 import hashlib
 import io
+import os
 from collections import defaultdict
 from datetime import datetime
 
 from . import db, market
 
 ACCOUNT = "futu_main"
+
+_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # 成交（含买卖费用）
 TRADE_TYPES = {
@@ -127,6 +131,57 @@ def cash_end(account_id: str = ACCOUNT) -> dict:
     return out
 
 
+_PRE_CACHE: dict = {}
+
+
+def pre2024_flows() -> dict:
+    """6519/9461 期（2021-04→2024-06）的银行存取，用于补齐「全历史净外部投入」。
+
+    为什么不并进 cash_flows：那批流水的余额属于已关闭的 6519 账户，写进同一张表会
+    覆盖 1599 的现金锚点（cash_end 取每币种最后一条余额）。这里只取金额、只算净额。
+    数据源固定为 data/source/futu/资金明细-美股融资融券账户(6519)-*.csv。
+    """
+    pat = os.path.join(_ROOT, "data", "source", "futu", "资金明细-美股融资融券账户(6519)-*.csv")
+    files = sorted(glob.glob(pat))
+    if not files:
+        return {"has_data": False, "rows": 0, "deposit_usd": 0.0, "withdraw_usd": 0.0,
+                "net_usd": 0.0, "by_ccy": {}}
+    path = files[-1]
+    mtime = os.path.getmtime(path)
+    if _PRE_CACHE.get("path") == path and _PRE_CACHE.get("mtime") == mtime:
+        return _PRE_CACHE["data"]
+
+    dep, wd = defaultdict(float), defaultdict(float)
+    first = last = None
+    n = 0
+    with open(path, encoding="utf-8-sig") as fh:
+        for r in csv.DictReader(fh):
+            t = (r.get("交易类型") or "").strip()
+            ccy = (r.get("币种") or "USD").strip() or "USD"
+            at = _iso(r.get("创建时间") or "")
+            amt = _num(r.get("金额"))
+            if not at or not amt:
+                continue
+            n += 1
+            first = at if not first else min(first, at)
+            last = at if not last else max(last, at)
+            if "转存" in t or "退款" in t:
+                dep[ccy] += amt
+            elif "转取" in t:
+                wd[ccy] += amt
+    rates = _rates()
+    usd = lambda d: round(sum(v * rates.get(c, 1.0) for c, v in d.items()), 2)  # noqa: E731
+    data = {
+        "has_data": True, "rows": n, "file": os.path.basename(path),
+        "first": (first or "")[:10], "last": (last or "")[:10],
+        "deposit_usd": usd(dep), "withdraw_usd": usd(wd),
+        "net_usd": round(usd(dep) + usd(wd), 2),
+        "by_ccy": {c: round(dep[c] + wd[c], 2) for c in set(dep) | set(wd)},
+    }
+    _PRE_CACHE.update(path=path, mtime=mtime, data=data)
+    return data
+
+
 def _bucket_total(rows: list[dict], types: set, rates: dict) -> dict:
     """按币种汇总一组类型的金额，并给 USD 折算。"""
     by = defaultdict(float)
@@ -188,10 +243,29 @@ def summary(account_id: str = ACCOUNT) -> dict:
         "by_symbol": [{"symbol": k, "net_usd": round(v, 2)}
                       for k, v in sorted(by_sym.items(), key=lambda x: x[1])],
     }
-    # 净外部投入 = 银行存入 + 银行取出（负数）+ 资产迁移/换汇净额
-    # 校验恒等式：net_external + net_result 应等于末笔余额
-    out["net_external"] = round(out["deposit"]["usd"] + out["withdraw"]["usd"]
-                                 + out["migration"]["usd"], 2)
+    # ── 净外部投入：两个口径必须分开，混用就是错账的根源 ─────────────
+    # 段口径（只算 1599 这一个子账户）：银行存入 + 取出 + 资产迁移。
+    #   迁移是同一富途号内部子账户升级带过来的资产，对本段是「承接进来的本金」。
+    # 全历史口径（这个富途号从 2021-04 开户至今）：2021–2024 期的存取 + 1599 期存取 + 券商「其他」。
+    #   迁移在全历史里是内部转移，**不能**再算一次投入，否则等于把同一笔钱记两次：
+    #   一次算成 2021–2024 的入金，一次算成 2024-08 的迁移。
+    # 旧版只做了「段口径却当全历史用」：漏掉 2021–2024 的 41,500 入金，又把 22,521.97 的迁移算成入金，
+    # 结果净投入少 19,017.65，累计盈亏被抬高同样的数（富途 App 显示 −32,416.57，系统显示 −19,757.98）。
+    seg_in = round(out["deposit"]["usd"] + out["withdraw"]["usd"]
+                   + out["migration"]["usd"], 2)
+    out["net_external_segment"] = seg_in
+    pre = pre2024_flows()
+    other = float(db.get_meta("futu_other_inflow_usd") or 0)
+    fx_effect = float(db.get_meta("futu_fx_effect_usd") or 0)
+    if account_id == ACCOUNT:
+        out["pre2024"] = pre
+        out["other_inflow_usd"] = round(other, 2)
+        out["fx_effect_usd"] = round(fx_effect, 2)
+        out["net_external"] = round(
+            float(pre.get("net_usd") or 0) + out["deposit"]["usd"]
+            + out["withdraw"]["usd"] + other, 2)
+    else:
+        out["net_external"] = seg_in
     out["net_result"] = round(out["trading_net"]["usd"] + out["income"]["usd"]
                               + out["cost"]["usd"] + out["fund_flow"]["usd"], 2)
     return out

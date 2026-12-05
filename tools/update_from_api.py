@@ -33,6 +33,7 @@ TYPE_MAP = {
     "Bank Transfer Withdrawal": "银行转取",
     "Asset Transfer": "资产迁移",
     "Currency Exchange": "货币兑换",
+    "Auto Currency Exchange": "货币兑换",
     "Stock Buy Execution": "股票买入成交",
     "Stock Sell Execution": "股票卖出成交",
     "Stock Buy Fee": "股票买入费用",
@@ -77,6 +78,13 @@ def _num(s: str) -> float:
     return float((s or "0").replace(",", "").replace("+", "").strip() or 0)
 
 
+def _row_id(account: str, r: dict) -> str:
+    """同一行流水永远得到同一个 id，重复导入不会重复记账。"""
+    key = (f"{account}|{r['occurred_at']}|{r['trade_type']}|{r['symbol']}|"
+           f"{r['amount']}|{r['balance']}|{r['ccy']}")
+    return hashlib.sha1(key.encode()).hexdigest()[:16]
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--dry-run", action="store_true")
@@ -111,9 +119,21 @@ def main() -> int:
             "occurred_at": ts.strftime("%Y-%m-%d %H:%M:%S"),
         })
 
+    # 分界：CSV 导入覆盖到哪一天。API 只补这天之后的行，避免与 CSV 历史重复记账。
+    csv_end = db.query("SELECT MAX(occurred_at) AS m FROM cash_flows "
+                       "WHERE account_id=? AND source_file LIKE '%.csv'", (ACCOUNT,))[0]["m"] or ""
     last = db.query("SELECT MAX(occurred_at) AS m FROM cash_flows WHERE account_id=?", (ACCOUNT,))[0]["m"] or ""
-    new_rows = sorted([r for r in rows if r["occurred_at"] > last], key=lambda x: x["occurred_at"])
-    print(f"快照 {generated}：可映射 {len(rows)} 行，台账尾 {last}，待补 {len(new_rows)} 行")
+    have = {r["id"] for r in db.query("SELECT id FROM cash_flows WHERE account_id=?", (ACCOUNT,))}
+    new_rows = []
+    for r in sorted(rows, key=lambda x: x["occurred_at"]):
+        if r["occurred_at"] <= csv_end:
+            continue
+        if _row_id(ACCOUNT, r) in have:
+            continue
+        new_rows.append(r)
+    backfill = [r for r in new_rows if r["occurred_at"] <= last]
+    print(f"快照 {generated}：可映射 {len(rows)} 行，台账尾 {last}，待补 {len(new_rows)} 行"
+          + (f"（其中 {len(backfill)} 行补历史跳过）" if backfill else ""))
     if unknown:
         print(f"跳过 {len(unknown)} 行（类型或余额无法确定，不猜）：")
         for u in sorted(set(unknown)):
@@ -125,9 +145,7 @@ def main() -> int:
     if not args.dry_run and new_rows:
         with db.db() as conn:
             for r in new_rows:
-                rid = hashlib.sha1(
-                    f"{ACCOUNT}|{r['occurred_at']}|{r['trade_type']}|{r['symbol']}|"
-                    f"{r['amount']}|{r['balance']}|{r['ccy']}".encode()).hexdigest()[:16]
+                rid = _row_id(ACCOUNT, r)
                 conn.execute(
                     "INSERT OR REPLACE INTO cash_flows"
                     "(id,account_id,trade_type,symbol,name,amount,balance,ccy,occurred_at,source_file)"
@@ -184,7 +202,7 @@ def main() -> int:
                 "note": f"券商快照 {generated[:16]}",
             })
         for g in gone:
-            full = db.one("SELECT * FROM positions WHERE id=?", (g["id"]) ) or {}
+            full = db.one("SELECT * FROM positions WHERE id=?", [g["id"]]) or {}
             full = {k: v for k, v in full.items() if k != "quality_note"}
             full.update({"qty": 0.0, "status": "closed", "quality": "reject",
                          "note": f"券商快照 {generated[:16]} 已无此持仓，置为平仓"})

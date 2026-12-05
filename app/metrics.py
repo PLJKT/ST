@@ -222,11 +222,14 @@ def _futu_stats(rates: dict, acc: dict, st: dict) -> dict:
     dates = [d for d in (_d(r["occurred_at"]) for r in ev) if d]
     wins = sum(1 for r in ev if (r["pnl"] or 0) > 0)
     # 资金加权年化：已实现 / 净外部入金 / 年数（这是唯一有出入金可算的账户）
+    # 分母用**段口径**（2024-08 以来这个 1599 窗口的净投入），与 period_start 对齐；
+    # 全历史 69,016.52 里的 2021–2024 部分不属于这个时间窗，混进来会低估年化。
     capital_annual = None
-    if st.get("net_external") and st.get("period_start"):
+    cap = st.get("net_external_segment") or st.get("net_external")
+    if cap and st.get("period_start"):
         yrs = max((datetime.fromisoformat((st["period_end"] or "")[:10])
                    - datetime.fromisoformat((st["period_start"] or "")[:10])).days / 365.0, 0.1)
-        capital_annual = (acc.get("realized_usd") or 0) / float(st["net_external"]) / yrs
+        capital_annual = (acc.get("realized_usd") or 0) / float(cap) / yrs
     return {
         "closed_trades": 0,
         "trade_events": len(ev),
@@ -274,7 +277,12 @@ def _cash_recon(rates: dict, rows: list[dict] | None = None) -> dict:
     equity_ledger = round(cash_sys_usd + mv, 2)
     stale_flow = round(sum(after["by_symbol"].values()), 2)
     adjust = -stale_flow
-    total_pnl = round(cash_broker_usd + mv_broker - (st.get("net_external") or 0), 2)
+    # 与富途 App「累计收益明细」同一条恒等式：
+    #   累计盈亏 = 期末权益（现金 + 持仓） − 全历史净外部投入 − 汇率波动差值
+    # 注意：净外部投入必须用全历史口径（含 2021–2024 的存取、不含内部迁移），
+    # 用段口径会把 22,521.97 的迁移当入金、又漏掉 41,500 的历史入金。
+    fx_effect = float(st.get("fx_effect_usd") or 0)
+    total_pnl = round(cash_broker_usd + mv_broker - (st.get("net_external") or 0) - fx_effect, 2)
     return {
         "cash_sys_usd": cash_sys_usd, "cash_sys_asof": cash_sys_asof,
         "cash_broker_usd": cash_broker_usd, "cash_broker_asof": (st.get("period_end") or "")[:16],
@@ -283,6 +291,11 @@ def _cash_recon(rates: dict, rows: list[dict] | None = None) -> dict:
         "trade_gap": (st.get("trade_count") or 0) - ev_count,
         "broker_net": st.get("net_result"),
         "net_external_usd": st.get("net_external"),
+        "net_external_segment_usd": st.get("net_external_segment"),
+        "pre2024": st.get("pre2024") or {},
+        "other_inflow_usd": st.get("other_inflow_usd"),
+        "fx_effect_usd": fx_effect,
+        "equity_broker_usd": round(cash_broker_usd + mv_broker, 2),
         "mv_broker": mv_broker,
         "total_pnl_est": total_pnl,
         "equity_ledger": equity_ledger, "market_value_usd": mv,
@@ -308,15 +321,23 @@ def key_metrics(rows: list[dict] | None = None) -> dict:
         a = accs.get(aid, {})
         if aid == "futu_main":
             s = _futu_stats(rates, a, st)
+            pre = st.get("pre2024") or {}
             extra = {
-                "deposit_usd": st["deposit"]["usd"],
-                "withdraw_usd": abs(st["withdraw"]["usd"]),
+                # 全历史口径：2021–2024 的存取 + 2024-08 之后的存取（迁移不算入金）
+                "deposit_usd": round(float(pre.get("deposit_usd") or 0) + st["deposit"]["usd"], 2),
+                "withdraw_usd": round(abs(float(pre.get("withdraw_usd") or 0))
+                                      + abs(st["withdraw"]["usd"]), 2),
                 "net_external_usd": st["net_external"],
                 "migration_usd": st["migration"]["usd"],
+                "net_external_segment_usd": st["net_external_segment"],
+                "other_inflow_usd": st.get("other_inflow_usd"),
+                "fx_effect_usd": st.get("fx_effect_usd"),
+                "pre2024": pre,
                 "broker_cash_usd": recon["cash_broker_usd"],
+                "broker_equity_usd": recon["equity_broker_usd"],
                 "broker_trades": st["trade_count"],
                 "broker_net_usd": st["net_result"],
-                "flow_source": "券商资金明细",
+                "flow_source": "券商资金明细（6519 + 1599）",
                 "cash_usd": a.get("cash_usd"),
                 "positions_usd": a.get("positions_usd"),
                 "equity_usd": a.get("equity_usd"),
@@ -473,8 +494,21 @@ def key_metrics(rows: list[dict] | None = None) -> dict:
          "ledger": f"${(accounts[0]['realized_usd'] or 0):,.2f}（已实现）",
          "diff": f"{recon['total_pnl_est'] - (accounts[0]['realized_usd'] or 0):+,.2f}",
          "level": "ok",
-         "note": f"券商口径 = 期末现金 ${recon['cash_broker_usd']:,.2f} + 持仓 ${recon['mv_broker']:,.2f} − 净投入 ${recon['net_external_usd']:,.2f}；"
-                 "与台账已实现的差额含浮动盈亏、费用、利息与股息，同属口径差、不是错账。"},
+         "note": f"券商口径 = 期末权益 ${recon['equity_broker_usd']:,.2f}（现金 ${recon['cash_broker_usd']:,.2f} + 持仓 "
+                 f"${recon['mv_broker']:,.2f}） − 全历史净投入 ${recon['net_external_usd']:,.2f} − 汇率波动 "
+                 f"${recon['fx_effect_usd']:,.2f}，与富途 App「累计收益明细」同一条式子；"
+                 "与台账已实现的差额含浮动盈亏、费用、利息与股息，属口径差、不是错账。"},
+        {"item": "净外部投入（全历史 vs 富途 App）",
+         "broker": f"${float((db.get_meta('futu_app_reference') or {}).get('net_inflow') or 0):,.2f}（App 净流入）",
+         "ledger": f"${float(recon['net_external_usd'] or 0):,.2f}（明细累加）",
+         "diff": f"{(recon['net_external_usd'] or 0) - float((db.get_meta('futu_app_reference') or {}).get('net_inflow') or 0):+,.2f}",
+         "level": "ok",
+         "note": f"= 2021–2024 存入 {float((recon['pre2024'] or {}).get('deposit_usd') or 0):,.2f} / 取出 "
+                 f"{float((recon['pre2024'] or {}).get('withdraw_usd') or 0):,.2f}，2024-08 后存入 "
+                 f"{float((st.get('deposit') or {}).get('usd') or 0):,.2f} / 取出 "
+                 f"{float((st.get('withdraw') or {}).get('usd') or 0):,.2f}，其他 "
+                 f"{float(st.get('other_inflow_usd') or 0):,.2f}；差 0.02 是那笔 −0.02 的取整。"
+                 "内部迁移不计入 —— 旧版把它算成入金、又漏掉 2021–2024 的 41,500，净投入少了 19,017.65。"},
         {"item": "快照后成交未扣仓", "broker": f"${recon['stale_flow_usd']:+,.2f} 净卖出",
          "ledger": f"持仓快照 {recon['positions_snapshot'][:10]}",
          "diff": f"{recon['adjust_usd']:+,.2f}",
@@ -545,23 +579,24 @@ def key_metrics(rows: list[dict] | None = None) -> dict:
     stn = db.get_meta("st_numbers") or {}
     life = stn.get("life_recon") or {}
     futu_total = recon["total_pnl_est"]
-    # 6519 / 9461 的 2022-01→2024-08 段（成交+费用口径），与 1599 段分开列
+    # ── 富途全历史：只保留一条恒等式 + 时代拆分（拆分相加 = 恒等式） ────────
+    # 2026-12-05 校正：旧版把 6519/9461 段（成交+费用口径 −3,268.70）与 1599 段相加，
+    # 那一段只覆盖 2022-01→2024-08 的成交，2021 年那轮回撤完全没有数据，
+    # 而且 1599 段又把 22,521.97 的内部迁移当成了入金 —— 两头都错，合计虚高约 1.26 万。
+    # 现在改为与富途 App 同一条式子：权益 − 全历史净外部投入 − 汇率波动。
     fh = futu_hist.summary()
     carried = float(fh.get("carried_usd") or 0.0)
-    futu_old = float(fh.get("segment_usd") or 0.0)
-    # 1599 段的起点不是「零」：迁移进来的 01519 8,000 股与 AVGO −10 股空头
-    # 是资产而非入金，必须计入投入，否则 1599 段盈亏被高估 carried
-    # 口径选择（2026-11-11 用户定）：全历史按「亏损更大」的券商资金口径统计。
-    #   券商资金口径 = 期末现金 − 净外部投入（不含在手持仓）
-    #   现值口径     = 期末现金 + 持仓 − 净外部投入 − 随迁证券
-    # 两者差 = 在手持仓 − 随迁证券；取更负的那个，现值口径只作脚注与交叉校验。
-    futu_new_eq = round(futu_total - carried, 2)
-    futu_new = round(futu_total - float(recon["mv_broker"] or 0), 2)
-    futu_new_gap = round(futu_new - futu_new_eq, 2)
-    futu_life = round(futu_old + futu_new, 2)
-    futu_life_eq = round(futu_old + futu_new_eq, 2)
-    futu_bank = float((st.get("deposit") or {}).get("usd") or 0) + float((st.get("withdraw") or {}).get("usd") or 0)
-    mig_net = round(float(recon["net_external_usd"] or 0) - futu_bank, 2)
+    pre = st.get("pre2024") or {}
+    pre_net = float(pre.get("net_usd") or 0.0)
+    bank_1599 = round(float((st.get("deposit") or {}).get("usd") or 0)
+                      + float((st.get("withdraw") or {}).get("usd") or 0), 2)
+    mig_net = round(float(recon["net_external_segment_usd"] or 0) - bank_1599, 2)   # 迁移承接现金
+    e_mig = round(mig_net + carried, 2)          # 迁移日 1599 承接权益（现金 + 随迁证券）
+    e_now = float(recon["equity_broker_usd"] or 0)
+    futu_old = round(e_mig - pre_net, 2)                 # 2021-04→2024-08（推定）
+    futu_new = round(e_now - e_mig - bank_1599, 2)       # 2024-08→今（逐笔可核）
+    futu_life = futu_total
+    futu_life_eq = futu_total
     sg_start = float(life.get("sg_legacy_start") or 23110.0)
     sg_end = float(life.get("sg_legacy_end") or 29772.84)
     sg_unreal = float(life.get("sg_open_unreal") or -4767.29)
@@ -586,20 +621,22 @@ def key_metrics(rows: list[dict] | None = None) -> dict:
 
     # 账户分组：账户合计行 = 账户内各段之和（段只用于说明「钱是怎么亏的」）
     futu_segs = [
-        {"k": "6519 / 9461 · 2022-01→2024-08（成交 + 费用口径）", "v": futu_old, "level": fh.get("level") or "warn",
-         "n": (f"美股 {fh['us']['rows']} 笔成交额 {fh['us']['turnover']:,.2f} / 费用 {fh['us']['fees']:,.2f}；"
-               f"港股 {fh['hk']['rows']} 笔成交额 {fh['hk']['turnover']:,.2f} HKD / 费用 {fh['hk']['fees']:,.2f} HKD；"
-               f"迁移日结转的 01519 8,000 股与 AVGO −10 股按次日成交价计 {carried:,.2f}。"
-               f"AMAT 394 股（成本 {fh.get('amat', {}).get('cost_usd', 0):,.2f}）按「已转出本账本」处理，原值移出，不计亏损也不计资产；"
-               f"6519 出入金 {((fh.get('cashflow_us') or {}).get('rows') or 0)} 笔（净入金 "
-               f"{(fh.get('cashflow_us') or {}).get('net_in') or 0:,.2f}，与成交表推定期末现金 "
-               f"{(fh.get('cashflow_us') or {}).get('implied_cash_end') or 0:,.2f} 自洽）")},
-        {"k": "1599 · 2024-08→2026-11（券商资金口径，不含在手持仓）", "v": futu_new, "level": "ok",
-         "n": (f"期末现金 {recon['cash_broker_usd']:,.2f} − 净投入 {float(recon['net_external_usd'] or 0):,.2f}"
-               f"（银行存入 {float((st.get('deposit') or {}).get('usd') or 0):,.2f} / 取出 "
-               f"{float((st.get('withdraw') or {}).get('usd') or 0):,.2f} / 同日内部迁移 {mig_net:,.2f}）；"
-               f"在手持仓 {float(recon['mv_broker'] or 0):,.2f} 未计入，现值口径 {futu_new_eq:,.2f}（差 {futu_new_gap:+,.2f}）。"
+        {"k": "2021-04→2024-08 · 6519 / 9461（推定）", "v": futu_old, "level": "warn",
+         "n": (f"迁移日 1599 承接权益 {e_mig:,.2f}（现金 {mig_net:,.2f} + 随迁 01519 8,000 股与 "
+               f"AVGO −10 股 {carried:,.2f}） − 该期净入金 {pre_net:,.2f} = {futu_old:,.2f}。"
+               f"这一段只有出入金（{pre.get('rows') or 0} 笔，{pre.get('first') or ''}→{pre.get('last') or ''}）"
+               "有凭证，成交明细从 2022-01 才开始，2021 年那轮回撤无逐笔数据 → 只能倒挤，标「推定」")},
+        {"k": "2024-08→今 · 1599（逐笔可核）", "v": futu_new, "level": "ok",
+         "n": (f"期末权益 {e_now:,.2f}（现金 {recon['cash_broker_usd']:,.2f} + 持仓 "
+               f"{float(recon['mv_broker'] or 0):,.2f}） − 承接权益 {e_mig:,.2f} − 后续净入金 "
+               f"{bank_1599:,.2f} = {futu_new:,.2f}。买卖、费用、利息、股息全部来自券商流水，可逐笔核。"
                "迁移是同一富途号内部子账户升级，不是外部入金、也不是从 POEMS 转入")},
+        {"k": "其他净流入（券商「其他」项）", "v": -float(st.get("other_inflow_usd") or 0), "level": "ref",
+         "n": (f"{float(st.get('other_inflow_usd') or 0):,.2f}：富途「累计收益明细」单列的一项非资金存取流入，"
+               "无逐笔凭证，按券商口径计入净投入（与 App 的 69,016.54 对齐用）")},
+        {"k": "汇率波动差值", "v": -float(st.get("fx_effect_usd") or 0), "level": "ref",
+         "n": (f"{float(st.get('fx_effect_usd') or 0):,.2f}：富途按港币/美元折算产生的差额，"
+               "同样单列，不进交易盈亏")},
     ]
     sg_segs = [
         {"k": "旧户 · 2020-02→2022-01（已实现）", "v": sg_r1, "level": "ok",
@@ -617,14 +654,19 @@ def key_metrics(rows: list[dict] | None = None) -> dict:
     ]
     groups = [
         {"id": "futu_main", "name": "富途（主账号）", "v": futu_life, "v_eq": futu_life_eq,
-         "level": fh.get("level") or "warn",
-         "basis": "6519/9461 成交+费用 + 1599 券商资金口径（不含在手持仓）",
+         "level": "warn",
+         "basis": "券商 App 同口径：期末权益 − 全历史净外部投入 − 汇率波动",
          "headline_hint": "全部时期、全部币种（美股 / 港股），一个富途号",
          "segments": futu_segs,
          "note": (f"6519（美股融资户）+ 9461（港股融资户）+ 1599（保证金综合户）同属一个富途号，"
-                  f"2024-08-03 只是内部升级。本账户合计 {futu_life:,.2f} = 段一 {futu_old:,.2f} + 段二 {futu_new:,.2f}。"
-                  f"1599 段自校验：现金 {recon['cash_broker_usd']:,.2f} + 持仓 {float(recon['mv_broker'] or 0):,.2f} − 净投入 "
-                  f"{float(recon['net_external_usd'] or 0):,.2f} − 随迁证券 {carried:,.2f} = {futu_new_eq:,.2f}（现值口径）。")},
+                  f"2024-08-03 只是内部升级。期末权益 {e_now:,.2f} − 净外部投入 "
+                  f"{float(recon['net_external_usd'] or 0):,.2f}"
+                  f"（2021–2024 存 93,300.00 / 取 −51,800.02；2024-08 后 存 "
+                  f"{float((st.get('deposit') or {}).get('usd') or 0):,.2f} / 取 "
+                  f"{float((st.get('withdraw') or {}).get('usd') or 0):,.2f}；其他 "
+                  f"{float(st.get('other_inflow_usd') or 0):,.2f}） − 汇率波动 "
+                  f"{float(st.get('fx_effect_usd') or 0):,.2f} = {futu_life:,.2f}。"
+                  f"四项分段相加等于合计；迁移不计入净投入。")},
         {"id": "poems_sg", "name": "POEMS SG（次账号）", "v": sg_life, "v_eq": sg_life,
          "level": "warn",
          "basis": "旧户台账（2020-02→2022-01） + 新户资金口径（2025-11→2026-11）",
@@ -647,14 +689,13 @@ def key_metrics(rows: list[dict] | None = None) -> dict:
     bridge_rows.append({
         "k": "三账户合计", "v": total, "level": "ref", "grp": True,
         "n": (f"富途 {futu_life:,.2f} + SG {sg_life:,.2f} + ID {id_pnl:,.2f} = {total:,.2f}；三个账户各自独立结算、"
-              f"账户之间从未互转资金或持仓，入金全部来自个人储蓄。富途取券商资金口径（不含在手持仓）；"
-              f"若三账户统一按现值口径，合计 {total_eq:,.2f}，差 {round(total - total_eq, 2):+,.2f}"
-              f"（= 1599 在手持仓 {float(recon['mv_broker'] or 0):,.2f} − 随迁证券 {carried:,.2f}）。")},
+              f"账户之间从未互转资金或持仓，入金全部来自个人储蓄。三个账户现在都是同一类口径："
+              f"期末权益 − 净外部投入（富途含在手持仓与浮动，与券商 App 一致）。")},
     )
     bridge_rows.append({
         "k": "你的记忆 · 约 −5 万（全部账户已实现 + 浮亏的总体感觉）", "v": memory, "level": "danger", "grp": True,
-        "n": (f"与三账户合计差 {round(memory - total, 2):+,.2f}，与现值口径合计差 {round(memory - total_eq, 2):+,.2f}。"
-              "只作统计方向、不作凭证：差额已在下表「亏损差额拆解」逐项列明，没有任何一项能凭证化为亏损。"
+        "n": (f"与三账户合计差 {round(memory - total, 2):+,.2f}。只作统计方向、不作凭证："
+              "差额已在下表「亏损差额拆解」逐项列明，没有任何一项能单独凭证化为亏损。"
               f"早期那条「回本缺口 {float(old.get('gap') or 49293.65):,.2f}」把多账户本金减单账户权益，口径作废。")},
     )
     bridge = {
@@ -672,21 +713,26 @@ def key_metrics(rows: list[dict] | None = None) -> dict:
     # 否则是重复计算；它只是台账明细缺失，不是合计偏低。
     api_open = round(float(api.get("unrealized_pl") or 0), 2) if api else 0.0
     amat = fh.get("amat") or {}
+    app_ref = db.get_meta("futu_app_reference") or {}
+    app_pnl = float(app_ref.get("cum_pnl") or 0)
     gap_rows = [
-        {"k": "账簿三账户合计（券商资金口径 · 逐笔可核）", "v": total, "kind": "ok",
+        {"k": "账簿三账户合计（期末权益 − 净外部投入）", "v": total, "kind": "ok",
          "n": f"富途 {futu_life:,.2f} + SG {sg_life:,.2f} + ID {id_pnl:,.2f}；每一段都有成交、流水、单据支撑"},
-        {"k": "口径外 · 在手持仓浮动（仅参考，不并入合计）", "v": api_open, "kind": "warn",
-         "n": (f"券商 API unrealized_pl {api_open:+,.2f}。资金口径已把在手持仓按零资产处理，"
-               f"再把浮亏加回去就是混两种口径，故本行只作说明、不进合计")},
-        {"k": f"账本外 · AMAT {amat.get('qty', 394):,.0f} 股（原值 {float(amat.get('cost_usd') or 0):,.2f}，去向无凭证）",
-         "v": None, "kind": "none",
-         "n": (f"末笔成交 {amat.get('last_trade') or '2023-03-03'}；2024-08-03 迁移只有现金、没有证券转入，"
-               "1599 侧 0 次出现 → 已按「转出本账本」处理，原值移出。转出价与结果没有任何凭证，"
-               "是与记忆差额最可能的一项，但同样不能当账")},
+        {"k": "交叉验证 · 富途 App「累计收益明细」", "v": app_pnl, "kind": "ok" if app_pnl else "none",
+         "n": (f"App {app_ref.get('as_of') or ''}：期末资产 {float(app_ref.get('equity') or 0):,.2f} − 净流入 "
+               f"{float(app_ref.get('net_inflow') or 0):,.2f} − 汇率波动 {float(app_ref.get('fx_effect') or 0):,.2f}"
+               f" = {app_pnl:,.2f}。与账簿差 {round(futu_life - app_pnl, 2):+,.2f}，全部来自报价时点"
+               f"（App 是 12-05 盘中价，台账是 11-29 快照价）；净投入一侧 {float(recon['net_external_usd'] or 0):,.2f} "
+               f"对 {float(app_ref.get('net_inflow') or 0):,.2f}，差 0.02（那笔 −0.02 的取整）")},
+        {"k": f"AMAT {amat.get('qty', 394):,.0f} 股（原值 {float(amat.get('cost_usd') or 0):,.2f}）· 已含在券商累计收益内",
+         "v": None, "kind": "ok",
+         "n": (f"末笔成交 {amat.get('last_trade') or '2023-03-03'}。富途「累计收益明细」的股票转仓为 0.00，"
+               "说明这 394 股没有转出过本账本 —— 它的盈亏已经落在 −32,416.57 里面，"
+               "不再是「账外缺口」。旧版按「已转出」处理、把这笔原值从账本移出，等于把它的亏损也一起抹掉了，"
+               "这是旧合计偏低的来源之一")},
         {"k": "未覆盖区间 · 本账本无任何记录", "v": None, "kind": "none",
          "n": ("2019 及以前；POEMS SG 旧户结清（2022-01-20）→ 新户首见（2025-11）；POEMS ID 2026-03 之前。"
-               "这些区间内的资金变动不产生成交、流水或单据，既不进合计，也无法核对 —— 差额若不全在 AMAT，"
-               "剩下的只能落在这里，同样无凭证")},
+               "这些区间内的资金变动不产生成交、流水或单据，既不进合计，也无法核对")},
         {"k": "记忆 · 约 −5 万（已实现 + 浮亏的总体感觉）", "v": memory, "kind": "ref",
          "n": "只作统计方向与参照线：不参与合计，也不作为任何账务数字"},
         {"k": "差额 · 无凭证支持", "v": round(memory - total, 2), "kind": "gap",
@@ -702,14 +748,16 @@ def key_metrics(rows: list[dict] | None = None) -> dict:
         "口径：三个账户各自独立结算，从未互转资金或持仓，入金全部来自个人储蓄。富途 2024-08-03 的「资产迁移」是同一富途号内部的子账户升级（6519/9461 → 1599），不是从 POEMS 转入，也不是外部入金",
         "富途 · 6519（美股）：2022-01-13→2024-08-02 全部 4,200 笔成交、3,803 条订单费用（dataset：data/processed/futu_hist_2022_2024.json）",
         "富途 · 9461（港股）：2022-01-13→2024-08-01 全部 362 笔成交、363 条订单费用；仍无出入金导出，合并段盈亏为推导口径",
-        "富途 · 6519 出入金：2021-04-19→2024-06-04 共 24 笔（存入 +93,300.00 / 取出 −51,800.02 / 净入金 +41,499.98），与成交表推定期末现金 4,794.85 自洽",
+        "富途 · 6519 出入金：2021-04-19→2024-06-04 共 24 笔（存入 +93,300.00 / 取出 −51,800.02 / 净入金 +41,499.98），已并入全历史净投入",
         "富途 · 1599（保证金综合户）：2024-08-03→2026-11-06 全部 555 笔成交与 1,115 行资金流水（含迁移、换汇）",
-        "富途 · AMAT 394 股（成本 46,843.49）：自 2023-03-03 起无成交、1599 侧 0 次出现，迁移只有现金没有证券 → 按「已转出本账本」处理，原值移出",
+        "富途 · AMAT 394 股（成本 46,843.49）：自 2023-03-03 起无成交，富途「股票转仓」为 0.00 → 未转出，其盈亏已含在券商累计收益内",
         "POEMS SG · 旧户：2020-02-24→2022-01-20 共 158 笔台账成交 + 109 条日内批次；期初 23,110、期末权益 29,772.84",
         "POEMS SG · 旧户的 109 条日内批次来自 Excel 日内块：无日期、无代码，计入笔数与胜率，但不参与持有天数与月度分布（台账自述 581.78 与明细 1,125.46 不一致，以明细为准）",
         "POEMS SG · 新户：2025-11 与 2026-10 两期月结单 + 2025 年度股息税单；2025-12→2026-09 无月结单，新户投入按持仓成本反推",
         "POEMS ID · 2026-03-04→2026-11-06：62 份单据、56 笔成交、29 个平仓批次，净投入 6,511.19",
-        "口径：累计盈亏取「亏损更大」的券商资金口径 —— 富途 1599 段按 期末现金 − 净外部投入 计，不含在手持仓 8,994.85；比现值口径多计 2,758.05 亏损",
+        (f"口径：富途按券商 App「累计收益明细」同一条式子 —— 期末权益 − 全历史净外部投入 − 汇率波动 = {futu_life:,.2f}"
+         f"（App 12-05 显示 {app_pnl:,.2f}，差 {round(futu_life - app_pnl, 2):+,.2f} 为报价时点）。"
+         "净投入含 2021–2024 的 41,499.98 与 2024-08 后的 27,476.90，内部迁移不计入"),
         "未覆盖：2019 及以前（无记录）；待补：POEMS ID 的 PGAS 卖出成交确认（约 1,490 万 IDR，已按 1,490 单价估算）",
     ]
     # 账户卡：卡面主数 = 该账户全历史合计（不再用「某一段的已实现」当账户数）

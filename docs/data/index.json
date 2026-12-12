@@ -61,6 +61,8 @@
 "history?interval=1d&market_code=US&period=1y&symbol=SQQQ": "data/1b90d5f2aa53.json",
 "info?market_code=US&symbol=PHILLIPMMF.SG": "data/474a699c63a0.json",
 "history?interval=1d&market_code=US&period=1y&symbol=PHILLIPMMF.SG": "data/c96c1717df89.json",
+"info?market_code=US&symbol=SHOP": "data/d56f6f64f271.json",
+"history?interval=1d&market_code=US&period=1y&symbol=SHOP": "data/059fece95935.json",
 "info?market_code=US&symbol=IQ": "data/eddbcf3859a9.json",
 "history?interval=1d&market_code=US&period=1y&symbol=IQ": "data/1c8b0ef0682e.json",
 "info?market_code=HK&symbol=0700.HK": "data/0918e007380a.json",

@@ -266,8 +266,10 @@ def summary(account_id: str = ACCOUNT) -> dict:
             + out["withdraw"]["usd"] + other, 2)
     else:
         out["net_external"] = seg_in
+    # 基金申购/赎回是「现金 ↔ 货基」的内部转换，不是交易盈亏，故不进 net_result；
+# 单独放在 fund_flow 里备查（否则申购 33,500 会把「累计交易净额」拉成假亏损）。
     out["net_result"] = round(out["trading_net"]["usd"] + out["income"]["usd"]
-                              + out["cost"]["usd"] + out["fund_flow"]["usd"], 2)
+                              + out["cost"]["usd"], 2)
     return out
 
 

@@ -176,14 +176,17 @@ def main() -> int:
         code = (p.get("code") or "")
         market = "HK" if code.startswith("HK.") else "US"
         sym = code.split(".", 1)[-1]
+        # 负数数量是空头：数量存正、方向记 SHORT，市值按负号计（否则会被 hygiene 判成坏数据）
         live.append({
             "id": f"{ACCOUNT}:{sym}:L", "symbol": sym, "market": market,
             "ccy": (p.get("currency") or "USD").upper(),
-            "qty": qty, "avg_cost": float(p.get("cost") or 0),
+            "qty": abs(qty), "side": "SHORT" if qty < 0 else "LONG",
+            "avg_cost": abs(float(p.get("cost") or 0)),
             "st_price": float(p.get("price") or 0),
             "name": p.get("name") or "",
         })
-    print("券商在场持仓：", [(x["symbol"], x["qty"], x["ccy"]) for x in live])
+    print("券商在场持仓：", [(x["symbol"], ("-" if x["side"] == "SHORT" else "") + f"{x['qty']:g}", x["ccy"])
+                          for x in live])
 
     existing = db.query("SELECT id, symbol, qty FROM positions WHERE account_id=? AND status='open'", (ACCOUNT,))
     keep = {x["id"] for x in live}
@@ -196,7 +199,7 @@ def main() -> int:
             db.replace_into("positions", {
                 "id": x["id"], "account_id": ACCOUNT, "symbol": x["symbol"],
                 "name": x["name"], "market": x["market"], "ccy": x["ccy"],
-                "side": "LONG", "qty": x["qty"], "avg_cost": x["avg_cost"],
+                "side": x["side"], "qty": x["qty"], "avg_cost": x["avg_cost"],
                 "st_price": x["st_price"], "status": "open",
                 "source": f"futu:openapi:{generated[:10]}",
                 "note": f"券商快照 {generated[:16]}",
@@ -208,6 +211,27 @@ def main() -> int:
                          "note": f"券商快照 {generated[:16]} 已无此持仓，置为平仓"})
             db.replace_into("positions", full)
         db.set_meta("positions_snapshot", generated[:16])
+        # 资产构成：现金之外还有「货基/基金资产」与「待结算」，不记下来权益就会少算一大块
+        f = acc.get("funds") or {}
+
+        def _f(key):
+            try:
+                return round(float(f.get(key) or 0), 2)
+            except (TypeError, ValueError):
+                return None
+        breakdown = {
+            "as_of": generated[:16],
+            "total_assets": _f("total_assets"),
+            "cash": _f("cash"),
+            "fund_assets": _f("funds_assets"),
+            "pending_asset": _f("pending_asset"),
+            "securities_assets": _f("securities_assets"),
+            "long_mv": _f("long_mv"),
+            "short_mv": _f("short_mv"),
+            "frozen_cash": _f("frozen_cash"),
+        }
+        db.set_meta("futu_assets_breakdown", breakdown)
+        print("资产构成：", breakdown)
         for ccy, amount in cash.items():
             db.replace_into("cash_balances", {
                 "account_id": ACCOUNT, "ccy": ccy, "amount": amount,

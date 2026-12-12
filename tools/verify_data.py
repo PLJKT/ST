@@ -25,7 +25,7 @@ EXCLUDE_FILES = {"manifest.json"}
 EXCLUDE_SUFFIX = (".db-wal", ".db-shm")
 
 sys.path.insert(0, str(ROOT / "tools"))
-from manifest_data import sha256_file  # 同一套哈希口径，避免两边实现漂移
+from manifest_data import is_excluded, sha256_file  # 同一套哈希口径与排除规则，避免两边实现漂移
 
 
 def main() -> int:
@@ -46,7 +46,7 @@ def main() -> int:
 
     listed = {e["path"] for e in doc["files"]}
     for p in DATA.rglob("*"):
-        if not p.is_file() or p.name in EXCLUDE_FILES or p.name.endswith(EXCLUDE_SUFFIX):
+        if not p.is_file() or is_excluded(p.relative_to(DATA).as_posix()):
             continue
         rel = p.relative_to(ROOT).as_posix()
         if rel not in listed:

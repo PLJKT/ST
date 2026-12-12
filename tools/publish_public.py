@@ -28,7 +28,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
-from redact import assert_clean, scrub_text  # noqa: E402
+from redact import assert_clean, label_subaccounts, scrub_text  # noqa: E402
 
 try:  # 私有库里存在；公开镜像里没有，此时不做文档替换
     from redact_secrets import DOC_TOKENS as _DOC_TOKENS
@@ -56,7 +56,7 @@ GIT = _find_git()
 REMOTE = "https://github.com/PLJKT/ST.git"
 
 COPY_DIRS = ["app", "web", "tools", "docs"]
-COPY_FILES = ["server.py", "run.bat", "requirements.txt", "README.md", "DEVELOPMENT.md", ".gitattributes"]
+COPY_FILES = ["server.py", "run.bat", "requirements.txt", "README.md", "DEVELOPMENT.md", "NUMBERS.md", ".gitattributes"]
 NEVER_COPY = {"tools/redact_secrets.py"}
 
 PUBLIC_HEADER = """<!-- 公开镜像说明（由 tools/publish_public.py 生成，勿手改本文件） -->
@@ -96,6 +96,7 @@ PUBLIC_DATA_README = """# data/（公开镜像）
 
 
 def sanitize(text: str) -> str:
+    text = label_subaccounts(text)
     for token, repl in _DOC_TOKENS:
         text = text.replace(token, repl)
     for word in _DOC_WORD_TOKENS:
@@ -146,7 +147,7 @@ def main() -> int:
         if src.exists():
             copy_file(src, dest / f)
 
-    for doc in ["README.md", "DEVELOPMENT.md"]:
+    for doc in ["README.md", "DEVELOPMENT.md", "NUMBERS.md"]:
         p = dest / doc
         if p.exists():
             p.write_text(PUBLIC_HEADER + sanitize(p.read_text(encoding="utf-8")), encoding="utf-8")

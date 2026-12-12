@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>ST v5 · 一个账本，两个门面</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%232b5cff'/%3E%3Ctext x='16' y='22' font-size='16' font-family='Arial' font-weight='700' fill='white' text-anchor='middle'%3EST%3C/text%3E%3C/svg%3E">
-<link rel="stylesheet" href="style.css?v=97">
+<link rel="stylesheet" href="style.css?v=99">
 </head>
 <body>
 <header class="topbar">
@@ -47,6 +47,7 @@
 <main>
   <!-- ============ 组合 ============ -->
   <section id="view-portfolio" class="view active">
+    <div class="alert-strip" id="alertStrip"></div>
     <div class="cards" id="acctCards"></div>
 
     <div class="kpis" id="kpis"></div>
@@ -169,6 +170,53 @@
           <button id="watchBtn" class="ghost wide">加入观察池</button>
         </div>
       </div>
+
+      <div class="odds-box" id="oddsBox">
+        <div class="mx-block-head">
+          <h3>多空胜率 · 输赢面</h3>
+          <span class="hint" id="oddsHint"></span>
+        </div>
+        <div class="odds-ctrl">
+          <div class="seg" id="oddsSide">
+            <button type="button" data-side="LONG" class="active">做多</button>
+            <button type="button" data-side="SHORT">做空</button>
+          </div>
+          <label>持有期
+            <select id="oddsH">
+              <option value="5">5 个交易日</option>
+              <option value="10">10 个交易日</option>
+              <option value="20" selected>20 个交易日</option>
+              <option value="60">60 个交易日</option>
+            </select>
+          </label>
+          <label>止损 <input id="oddsStop" type="number" step="0.1" min="0.1" placeholder="自动">%</label>
+          <label>止盈 <input id="oddsTarget" type="number" step="0.1" min="0.1" placeholder="自动">%</label>
+          <button type="button" id="oddsAuto" class="ghost btn-mini">按波动自动</button>
+          <label>单笔风险 <input id="oddsRisk" type="number" step="0.5" min="0.1" value="2">% 权益</label>
+          <label>账户 <select id="oddsAcct"></select></label>
+        </div>
+        <div class="odds-op" id="oddsOp"></div>
+        <div class="kpis small" id="oddsKpis"></div>
+        <div class="odds-size" id="oddsSize"></div>
+        <div class="table-wrap"><table class="grid compact" id="oddsCompare"></table></div>
+        <details class="odds-method">
+          <summary>算法说明</summary>
+          <ol>
+            <li><b>止损 / 止盈</b>：缺省按 14 日 ATR 取 2×ATR 止损、3×ATR 止盈（赔率 1.5），可手动改。</li>
+            <li><b>A 历史同条件回放</b>：过去一年每个交易日按同样规则进场，逐日用最高 / 最低价判断先碰哪条线；跳空越过止损按开盘价成交，同一天两条线都碰按「先止损」保守计。</li>
+            <li><b>B 去趋势块自助蒙特卡洛</b>：把每日（开 / 高 / 低 / 收 相对前收）按 5 日一块重抽样 4,000 条路径，并扣掉平均日收益——保留真实波动、肥尾和跳空，但不预测方向。</li>
+            <li><b>合并</b>：p = (n<sub>eff</sub>·p<sub>A</sub> + 12·p<sub>B</sub>) / (n<sub>eff</sub> + 12)，n<sub>eff</sub> ≈ 回放天数 / 持有期。历史样本越少，越向「无方向」基准收缩，避免把一年的单边行情当规律。</li>
+            <li><b>成本</b>：双边佣金 / 印花税 / 交易费；做空另加借券费（按空头占比估算，券商实际报价为准）与应付股息，按平均实际持有天数计。</li>
+            <li><b>判定</b>：净期望 &gt; 1 个标准误 → 正期望；&lt; −1 个标准误 → 负期望；之间 → 不显著。<b>凯利</b>只用「止盈 vs 止损」两种结局的条件胜率，建议最多用半凯利。</li>
+            <li><b>输赢面</b>：按「打到止损时亏掉账户权益的 X%」反推仓位，再给出止盈 / 止损 / 到期三种结局的金额与期望金额。</li>
+          </ol>
+          <p class="note-line">这是基于过去一年价格行为的统计，不是预测；财报、停牌、政策等事件风险不在样本里。</p>
+        </details>
+        <div class="odds-actions">
+          <button type="button" id="oddsPlan" class="ghost btn-mini">记为交易计划</button>
+          <span class="hint" id="oddsPlanOut"></span>
+        </div>
+      </div>
     </div>
 
     <div class="panel">
@@ -212,6 +260,40 @@
 
   <!-- ============ 分析 ============ -->
   <section id="view-analysis" class="view">
+    <div class="panel" id="attrPanel">
+      <div class="panel-head">
+        <h2>交易归因 · 钱亏在哪一类交易上</h2>
+        <div class="panel-tools"><span class="hint" id="attrHint">载入中…</span></div>
+      </div>
+      <ul class="attr-findings" id="attrFindings"></ul>
+      <div class="attr-grid" id="attrGroups"></div>
+      <p class="note-line" id="attrCoverage"></p>
+      <div class="mx-block">
+        <div class="mx-block-head"><h3>最伤的标的</h3></div>
+        <div class="table-wrap"><table class="grid compact" id="attrWorst"></table></div>
+      </div>
+      <div class="mx-block">
+        <div class="mx-block-head"><h3>成本侵蚀（逐年）</h3><span class="hint" id="costHint"></span></div>
+        <div class="table-wrap"><table class="grid compact" id="costTable"></table></div>
+        <p class="note-line" id="costNote"></p>
+      </div>
+      <div class="mx-block">
+        <div class="mx-block-head"><h3>基准对比 · 同样的钱同一天买指数</h3></div>
+        <div class="kpis small" id="benchKpis"></div>
+        <p class="note-line" id="benchNote"></p>
+      </div>
+      <div class="mx-block">
+        <div class="mx-block-head"><h3>印尼仓位 · 集中度与汇率风险</h3><span class="hint" id="idHint"></span></div>
+        <div class="table-wrap"><table class="grid compact" id="idTable"></table></div>
+        <p class="note-line" id="idNote"></p>
+      </div>
+      <div class="mx-block">
+        <div class="mx-block-head"><h3>计划 vs 实际</h3><span class="hint" id="planHint"></span></div>
+        <div class="table-wrap"><table class="grid compact" id="planTable"></table></div>
+        <p class="note-line">每次在本地页面做「模拟」或「新增持仓预检」都会记一笔计划；每日同步把新成交逐笔对上（同代码、成交前 3 天内）。没有对上的就是计划外交易。</p>
+      </div>
+    </div>
+
     <div class="panel story-panel">
       <div class="panel-head">
         <h2>交易历程 · 风格时间线</h2>
@@ -243,7 +325,7 @@
       <div class="mx-accs" id="mxAccounts"></div>
       <div class="mx-block">
         <div class="mx-block-head">
-          <h3>富途 1599 · 券商流水核对</h3>
+          <h3>富途 综合户 · 券商流水核对</h3>
           <span class="chip info" id="mxStTag">富途 · 资金明细</span>
           <span class="chip ok" id="mxApiTag" style="display:none">API 直连</span>
         </div>
@@ -281,7 +363,7 @@
         </div>
       </div>
       <div class="mx-block">
-        <div class="mx-block-head"><h3>资金去向 · 富途 1599</h3><span class="hint">仅富途券商流水，USD 折算，出金/费用为负</span></div>
+        <div class="mx-block-head"><h3>资金去向 · 富途 综合户</h3><span class="hint">仅富途券商流水，USD 折算，出金/费用为负</span></div>
         <div class="mx-buckets" id="mxBuckets"></div>
       </div>
       <div class="mx-block">
@@ -561,7 +643,8 @@
 </footer>
 
 <script src="echarts.min.js?v=56"></script>
-<script src="app.js?v=97"></script>
+<script src="odds.js?v=99"></script>
+<script src="app.js?v=99"></script>
 </body>
 </html>
 

@@ -138,8 +138,20 @@ def account_summaries() -> list[dict]:
         cash_usd = round(sum(to_usd(c["amount"], c["ccy"], rates) or 0 for c in cash_rows), 2)
         legacy_val = round(sum(r["value_usd"] or 0 for r in legacy_by_acc.get(aid, [])), 2)
         closed = a["status"] == "closed"
+        # 富途：现金流水只覆盖「现金」，申购进货币基金的钱（基金资产）和待交收资产不在流水余额里。
+        # 不加上它们，富途权益会少算两三万美元，纪律检查的分母（权益）也会被压低、把风险夸大。
+        other_usd, other_note = 0.0, None
+        if aid == "futu_main" and not closed:
+            bd = db.get_meta("futu_assets_breakdown") or {}
+            snap = str(db.get_meta("positions_snapshot") or "")
+            # 与 metrics._cash_recon 同一条件：资产构成必须和持仓快照是同一天，否则不混用
+            if bd.get("total_assets") is not None and str(bd.get("as_of") or "")[:10] == snap[:10]:
+                fund = float(bd.get("fund_assets") or 0)
+                pend = float(bd.get("pending_asset") or 0)
+                other_usd = round(fund + pend, 2)
+                other_note = f"货基 {fund:,.2f} + 待交收 {pend:,.2f}（券商 {str(bd.get('as_of') or '')[:16]}）"
         # 已关闭账户：权益强制为 0，历史台账只留档、不计入任何合计（ST 的口径）
-        equity = 0.0 if closed else round(pos_val + cash_usd, 2)
+        equity = 0.0 if closed else round(pos_val + cash_usd + other_usd, 2)
         floating = 0.0 if closed else round(sum(r["pnl_usd"] or 0 for r in pos), 2)
 
         realized_usd, realized_detail = None, None
@@ -166,9 +178,11 @@ def account_summaries() -> list[dict]:
             "base_ccy": a["base_ccy"], "status": a["status"],
             "feed": a.get("feed") or "", "feed_status": a.get("feed_status") or "",
             "markets": a["markets"], "opened_at": a["opened_at"], "closed_at": a["closed_at"],
+            "margin_enabled": bool(a.get("margin_enabled")),
             "note": a["note"],
             "positions_usd": 0.0 if closed else pos_val,
             "cash_usd": 0.0 if closed else cash_usd,
+            "other_assets_usd": other_usd, "other_assets_note": other_note,
             "equity_usd": equity,
             "legacy_positions_usd": legacy_val,
             "legacy_positions_count": len(legacy_by_acc.get(aid, [])),

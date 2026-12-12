@@ -650,8 +650,11 @@ def key_metrics(rows: list[dict] | None = None) -> dict:
     sg_new_pnl = round(float(sg_acc.get("equity_usd") or 0) - sg_new_invest, 2)
     sg_life = round(sg_r1 + sg_r2 + sg_new_pnl, 2)          # SG 本账户合计
     idr = float(life.get("idr_usd") or 18106.95)
-    pgas_usd = round(float(life.get("id_pgas_idr") or 14900000.0) / idr, 2)
-    id_pnl = round((id_acc.get("equity_usd") or 0) - (id_acc.get("net_external_usd") or 0) + pgas_usd, 2)
+    # PGAS 的三笔卖出（2026-10-22 17,500@1,380 / 10-28 10,000@1,275，另 10-27 买回 10,000@1,255）凭证已在库，
+    # 且已随 10–11 月成交净额计入 2026-11-06 的 ID 现金锚点（见 app/poems.py 的 cash_balances.source）。
+    # 这里再加「PGAS 回款」会把同一笔钱算两次，故恒为 0，只保留字段供页面显示。
+    pgas_usd = 0.0
+    id_pnl = round((id_acc.get("equity_usd") or 0) - (id_acc.get("net_external_usd") or 0), 2)
     total = round(futu_life + sg_life + id_pnl, 2)          # 三账户合计（亏损更大口径）
     total_eq = round(futu_life_eq + sg_life + id_pnl, 2)    # 三账户合计（现值口径）
     memory = float(life.get("memory_usd") or -50000.0)
@@ -690,8 +693,9 @@ def key_metrics(rows: list[dict] | None = None) -> dict:
     ]
     id_segs = [
         {"k": "2026-03→2026-11（资金口径）", "v": id_pnl, "level": "ok",
-         "n": (f"现值 {float(id_acc.get('equity_usd') or 0):,.2f} + PGAS 回款 {pgas_usd:,.2f} − 净投入 "
-               f"{float(id_acc.get('net_external_usd') or 0):,.2f}（IDR 折 USD，汇率 {idr:,.2f}）")},
+         "n": (f"现值 {float(id_acc.get('equity_usd') or 0):,.2f} − 净投入 "
+               f"{float(id_acc.get('net_external_usd') or 0):,.2f}（IDR 折 USD，汇率 {idr:,.2f}）；"
+               "PGAS 2026-10 三笔卖出与 GOTO 11-06 卖出凭证均在库，回款已并入 11-06 现金锚点，不单列")},
     ]
     groups = [
         {"id": "futu_main", "name": "富途（主账号）", "v": futu_life, "v_eq": futu_life_eq,
@@ -720,7 +724,9 @@ def key_metrics(rows: list[dict] | None = None) -> dict:
          "basis": "对账单净投入 vs 现值（IDR 折 USD）",
          "headline_hint": "只含 POEMS Indonesia",
          "segments": id_segs,
-         "note": "PGAS 卖出成交确认仍待补（约 1,490 万 IDR 已按 1,490 单价估算，计入本值）；补单后若单价不同，只影响本账户个位美元。"},
+         "note": ("PGAS 已清仓：2026-10-22 卖 17,500@1,380、10-27 买回 10,000@1,255、10-28 卖 10,000@1,275，"
+                  "三份成交确认都在库（data/raw/poems_txt）。回款已随 10–11 月成交净额并入 2026-11-06 的现金锚点，"
+                  "不再单列回款、也不再用估算单价。")},
     ]
     bridge_rows = []
     for g in groups:

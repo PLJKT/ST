@@ -141,6 +141,7 @@ async function loadPortfolio(refresh = false) {
     renderMarkets(ov.markets);
     renderMix(ov);
     syncAccountSelect(ov.accounts);
+    loadAlerts();
     setStatus("已更新 · " + (ov.as_of || "").slice(11));
     $("#footMeta").textContent = `台账生成 ${ov.st_reference?.as_of || "—"} · 折算 ${ov.fx_note ? "实时汇率" : ""}`;
   } catch (e) {
@@ -184,6 +185,9 @@ function renderAccounts(ov) {
     if (a.status !== "closed") {
       rows.push(`<div><span>持仓市值（实时）</span><b>${moneyB(a.positions_usd)}</b></div>`);
       rows.push(`<div><span>现金（券商期末）</span><b class="${signCls(a.cash_usd)}">${moneyB(a.cash_usd)}</b></div>`);
+      if (a.other_assets_usd) {
+        rows.push(`<div><span title="${a.other_assets_note || ""}">货基 + 待交收</span><b>${moneyB(a.other_assets_usd)}</b></div>`);
+      }
       rows.push(`<div><span>浮动盈亏</span><b class="${signCls(a.floating_usd)}">${signedB(a.floating_usd)}</b></div>`);
       if (adjHere && Math.abs(adjHere.adjust_usd || 0) > 100) {
         rows.push(`<div><span>9-24 后成交未同步</span><b class="down">${signedB(adjHere.adjust_usd)}</b></div>`);
@@ -229,7 +233,7 @@ function renderKpis(ov) {
   const items = [
     ["权益", moneyB(equity), useEst ? `台账 ${money(rc.equity_ledger)} · 校正 ${signed(rc.adjust_usd)}` : `${scopeTxt} · ${state.base}`, useEst ? "ref" : ""],
     ["持仓市值", moneyB(ov.total_positions_usd), `数量取券商 ${(rc.positions_snapshot || "").slice(0, 10) || "最新"} 快照 · 空头为负`, ""],
-    ["现金", moneyB(ov.total_cash_usd), "券商 11-06 期末余额", ov.total_cash_usd < 0 ? "down" : ""],
+    ["现金", moneyB(ov.total_cash_usd), `券商 ${(rc.cash_broker_asof || "").slice(0, 10) || "最新"} 期末余额`, ov.total_cash_usd < 0 ? "down" : ""],
     ["浮动盈亏", signedB(ov.total_floating_usd), "现价 vs FIFO 成本", signCls(ov.total_floating_usd)],
     ["净盈亏", signedB(ov.total_net_usd), "已实现 + 浮动", signCls(ov.total_net_usd)],
     ["杠杆", lev == null ? "—" : lev.toFixed(2) + "x", useEst ? "持仓 / 校正权益" : "持仓 / 权益", lev && lev > 1.5 ? "ref" : ""],
@@ -330,7 +334,7 @@ function renderPositions(rows) {
       <td>${r.market}</td>
       <td>${r.side === "SHORT" ? '<span class="down">空</span>' : "多"}</td>
       <td class="num">${num(r.qty, 0)}</td>
-      <td class="num">${num(r.avg_cost, 4)}</td>
+      <td class="num">${r.avg_cost == null ? "—" : (r.avg_cost < 0 ? `<span class="muted" title="券商成本价为负（${num(r.avg_cost, 4)}）：累计已实现收益已超过剩余持仓成本，这是券商原始口径，不是录入错误">负成本</span>` : num(r.avg_cost, 4))}</td>
       <td class="num" title="${r.price_asof || ""}">${num(r.price, decimals(r.ccy))} ${priceTag}</td>
       <td class="num">${money(r.value_native, r.ccy)}<span class="unit">${r.ccy}</span>${state.base !== "USD" && r.value_usd != null ? `<span class="unit">≈ ${moneyB(r.value_usd)}</span>` : ""}</td>
       <td class="num ${signCls(r.pnl_native)}">${signed(r.pnl_native, r.ccy)}</td>
@@ -624,8 +628,13 @@ async function showSymbol(symbol, marketCode) {
     const simBtn = $("#simBtn");
     simBtn.disabled = !eligible.length;
     $("#simOut").textContent = eligible.length ? "" : "没有活跃账户能交易该市场";
+    state.symInfo = info;
+    state.symBars = [];
+    $("#oddsHint").textContent = "载入行情…";
     const hist = await api(`/api/history?symbol=${encodeURIComponent(symbol)}&market_code=${marketCode}&period=1y&interval=1d`);
     renderSymbolChart(hist.bars || []);
+    state.symBars = hist.bars || [];
+    initOdds();
     setStatus("就绪");
   } catch (e) { banner("单票载入失败：" + e.message); }
 }
@@ -647,6 +656,156 @@ function renderSymbolChart(bars) {
     }],
   }, true);
 }
+
+/* ---------- 多空胜率（算法在 odds.js） ---------- */
+const ODDS = { side: "LONG", op: null };
+
+function initOdds() {
+  const s = state.symbol;
+  ODDS.op = Odds.operability(s.market, state.accounts, state.symInfo, s.symbol);
+  $$("#oddsSide button").forEach(b => {
+    const o = ODDS.op[b.dataset.side === "LONG" ? "long" : "short"];
+    // 参考市场两边都能看（仅参考）；做空不可操作时禁用按钮，理由放在 title 和下方提示里
+    b.disabled = b.dataset.side === "SHORT" && !o.ok;
+    b.title = o.reasons.join("；");
+  });
+  ODDS.side = "LONG";                             // 默认做多
+  $$("#oddsSide button").forEach(b => b.classList.toggle("active", b.dataset.side === ODDS.side));
+  $("#oddsStop").value = ""; $("#oddsTarget").value = "";
+  renderOdds();
+}
+
+function oddsParams(side) {
+  const v = id => { const x = parseFloat($(id).value); return x > 0 ? x / 100 : null; };
+  return { side, horizon: parseInt($("#oddsH").value, 10), stop: v("#oddsStop"), target: v("#oddsTarget") };
+}
+
+function oddsCtx() {
+  const info = state.symInfo || {};
+  const dy = info.div_yield == null ? 0 : Number(info.div_yield) / 100;
+  return { market: state.symbol.market, symbol: state.symbol.symbol, info, divYield: dy };
+}
+
+function syncOddsAccounts() {
+  const op = ODDS.op[ODDS.side === "LONG" ? "long" : "short"];
+  const ids = op.accounts.length ? op.accounts : [];
+  const prev = $("#oddsAcct").value;
+  const opts = state.accounts.filter(a => ids.includes(a.id));
+  $("#oddsAcct").innerHTML = opts.length
+    ? opts.map(a => `<option value="${a.id}">${a.name} · 权益 ${money(a.equity_usd)}</option>`).join("")
+    : `<option value="">（无可用账户，按合并权益估算）</option>`;
+  if (opts.some(a => a.id === prev)) $("#oddsAcct").value = prev;
+}
+
+const VERDICT = { positive: ["正期望", "ok"], negative: ["负期望", "danger"], flat: ["不显著", "warn"] };
+const pc = (v, d = 1) => v == null ? "—" : (v * 100).toFixed(d) + "%";
+const spc = (v, d = 2) => v == null ? "—" : (v >= 0 ? "+" : "") + (v * 100).toFixed(d) + "%";
+
+function renderOdds() {
+  if (!state.symbol || !ODDS.op) return;
+  const bars = state.symBars || [];
+  const side = ODDS.side;
+  const op = ODDS.op[side === "LONG" ? "long" : "short"];
+  syncOddsAccounts();
+  const lvl = { ok: "ok", warn: "warn", danger: "danger", off: "info" };
+  const head = side === "LONG"
+    ? (op.ok ? chip("可做多", "ok") : chip("做多仅参考", "info"))
+    : (op.ok ? chip(op.level === "ok" ? "可做空" : "可做空（有条件）", lvl[op.level]) : chip("不可做空", "danger"));
+  const other = ODDS.op[side === "LONG" ? "short" : "long"];
+  $("#oddsOp").innerHTML = head + op.reasons.map(r => chip(r, lvl[op.level] === "ok" ? "info" : lvl[op.level])).join("")
+    + (side === "LONG" && !other.ok ? chip("做空不可用：" + other.reasons[0], "info") : "");
+
+  const ctx = oddsCtx();
+  const r = Odds.analyze(bars, oddsParams(side), ctx);
+  if (r.error) {
+    $("#oddsHint").textContent = r.error;
+    $("#oddsKpis").innerHTML = ""; $("#oddsSize").innerHTML = ""; $("#oddsCompare").innerHTML = "";
+    return;
+  }
+  ODDS.last = r;
+  if (r.warnings && r.warnings.length) {
+    $("#oddsOp").innerHTML += r.warnings.map(w => chip(w, "danger")).join("");
+  }
+  if (!$("#oddsStop").value) $("#oddsStop").placeholder = (r.stop * 100).toFixed(1) + "（自动）";
+  if (!$("#oddsTarget").value) $("#oddsTarget").placeholder = (r.target * 100).toFixed(1) + "（自动）";
+  $("#oddsHint").textContent = `基于 ${r.bars} 个交易日（至 ${r.last}）· 波动尺度 ${pc(r.atr, 2)} · 历史权重 ${(r.weightHist * 100).toFixed(0)}%`
+    + (op.ok ? "" : " · 当前方向不可操作，数字仅供参考");
+  const [vt, vc] = VERDICT[r.verdict];
+  const kp = [
+    ["止盈先到", pc(r.pWin), `+${pc(r.target)} · 历史 ${pc(r.hist.pWin)}（95% ${pc(r.hist.ci[0], 0)}–${pc(r.hist.ci[1], 0)}）/ 模拟 ${pc(r.mc.pWin)}`, "up"],
+    ["止损先到", pc(r.pLoss), `−${pc(r.stop)} · 历史 ${pc(r.hist.pLoss)} / 模拟 ${pc(r.mc.pLoss)}`, "down"],
+    ["到期未触发", pc(r.pTime), `平均 ${spc(r.timeRet)}（${r.horizon} 日后平仓）`, ""],
+    ["每笔净期望", spc(r.evNet), `${chip(vt, vc)} 毛 ${spc(r.evGross)} − 成本 ${pc(r.cost, 2)} · 标准误 ${pc(r.se, 2)}`, signCls(r.evNet)],
+    ["胜率 vs 盈亏平衡", `${pc(r.pWin / Math.max(1e-9, r.pWin + r.pLoss))} / ${pc(r.breakeven)}`, `赔率 ${r.payoff.toFixed(2)} · 优势 ${spc(r.edge, 1)}`, signCls(r.edge)],
+    ["凯利 / 半凯利", r.kelly > 0 ? `${pc(r.kelly)} / ${pc(r.halfKelly)}` : "不下注", r.kelly > 0 ? "以账户权益计的最优仓位上限" : "条件胜率不足以覆盖赔率", r.kelly > 0 ? "" : "down"],
+  ];
+  $("#oddsKpis").innerHTML = kp.map(([k, v, s, cls]) =>
+    `<div class="kpi"><div class="k">${k}</div><div class="v ${cls}">${v}</div><div class="s">${s}</div></div>`).join("")
+    + `<div class="kpi" style="grid-column:1/-1"><div class="k">结局分布（单笔收益 5% / 50% / 95% 分位：${spc(r.p05, 1)} / ${spc(r.p50, 1)} / ${spc(r.p95, 1)}；平均持有 ${r.days.toFixed(1)} 天）</div>
+        <div class="odds-bar"><i style="width:${r.pWin * 100}%;background:var(--green)"></i><i style="width:${r.pTime * 100}%;background:#59708f"></i><i style="width:${r.pLoss * 100}%;background:var(--red)"></i></div></div>`;
+
+  // 输赢面：按单笔风险反推仓位
+  const acct = state.accounts.find(a => a.id === $("#oddsAcct").value);
+  const equity = acct ? acct.equity_usd : state.accounts.reduce((s, a) => s + (a.status === "active" ? a.equity_usd || 0 : 0), 0);
+  const raw = (state.symInfo && state.symInfo.raw) || {};
+  const price = bars.length ? bars[bars.length - 1].c : Number(raw.currentPrice);
+  const ccy = raw.currency || { US: "USD", HK: "HKD", ID: "IDR", CN: "CNY" }[state.symbol.market] || "USD";
+  const fx = (state.fx && state.fx[ccy]) || 1;
+  const m = Odds.MARKETS[state.symbol.market] || {};
+  const caps = [{ usd: equity * 0.30, label: "单票集中度 30%" }];
+  if (acct && !acct.margin_enabled) caps.push({ usd: Math.max(0, acct.cash_usd || 0), label: "现金户可用现金" });
+  const sz = Odds.sizing(r, { equityUsd: equity, riskPct: (parseFloat($("#oddsRisk").value) || 2) / 100, price, fx, lot: m.lot, caps });
+  ODDS.size = sz;
+  if (sz) {
+    const lotNote = m.lot ? `每手 ${m.lot} 股` : "港股每手股数因股而异，下单前按券商每手取整";
+    const cells = [
+      ["建议数量", `${nf0.format(sz.qty)} 股`, `${side === "LONG" ? "买入" : "卖空"} @ ${num(price, decimals(ccy))} ${ccy} · ${lotNote}`],
+      ["名义金额", money(sz.notionalUsd), `占所选账户权益 ${pc(sz.weightOfEquity)} · 受「${sz.boundBy}」约束`],
+      ["若止盈", `<span class="up">${signed(sz.winUsd)}</span>`, `概率 ${pc(r.pWin)}`],
+      ["若止损", `<span class="down">${signed(sz.lossUsd)}</span>`, `概率 ${pc(r.pLoss)} · 风险预算 ${money(sz.riskUsd)}（跳空可能更多）`],
+      ["若到期平仓", `<span class="${signCls(sz.timeUsd)}">${signed(sz.timeUsd)}</span>`, `概率 ${pc(r.pTime)}（平均情形）`],
+      ["期望金额 / 笔", `<span class="${signCls(sz.evUsd)}">${signed(sz.evUsd)}</span>`, `做 10 笔约 ${signed(sz.evUsd * 10)}`],
+    ];
+    $("#oddsSize").innerHTML = sz.qty > 0 ? cells.map(([k, v, s]) =>
+      `<div class="cell"><div class="k">${k}</div><div class="v">${v}</div><div class="s">${s}</div></div>`).join("")
+      : `<div class="cell"><div class="k">输赢面</div><div class="v">不足 1 手</div><div class="s">按 ${$("#oddsRisk").value}% 风险与当前止损，买不起最小单位</div></div>`;
+  } else { $("#oddsSize").innerHTML = ""; }
+
+  // 多空对照（同一组参数）
+  const rows = ["LONG", "SHORT"].map(sd => {
+    const o = ODDS.op[sd === "LONG" ? "long" : "short"];
+    const x = sd === side ? r : Odds.analyze(bars, { ...oddsParams(sd) }, ctx);
+    if (x.error) return "";
+    const [t, c] = VERDICT[x.verdict];
+    return `<tr class="${sd === side ? "active-row" : ""}"><td>${sd === "LONG" ? "做多" : "做空"}${o.ok ? "" : ' <span class="chip info tag-mini">不可操作 · 仅参考</span>'}</td>
+      <td class="num up">${pc(x.pWin)}</td><td class="num down">${pc(x.pLoss)}</td><td class="num">${pc(x.pTime)}</td>
+      <td class="num">${pc(x.breakeven)}</td><td class="num">${pc(x.cost, 2)}</td>
+      <td class="num ${signCls(x.evNet)}">${spc(x.evNet)}</td><td>${chip(t, c)}</td></tr>`;
+  }).join("");
+  $("#oddsCompare").innerHTML = `<thead><tr><th>方向（同参数）</th><th class="num">止盈先到</th><th class="num">止损先到</th>
+    <th class="num">到期</th><th class="num">盈亏平衡</th><th class="num">成本</th><th class="num">净期望/笔</th><th>判定</th></tr></thead><tbody>${rows}</tbody>`;
+}
+
+$$("#oddsSide button").forEach(b => b.addEventListener("click", () => {
+  if (b.disabled) return;
+  ODDS.side = b.dataset.side;
+  $$("#oddsSide button").forEach(x => x.classList.toggle("active", x === b));
+  renderOdds();
+}));
+["#oddsH", "#oddsStop", "#oddsTarget", "#oddsRisk", "#oddsAcct"].forEach(id =>
+  $(id).addEventListener("change", () => renderOdds()));
+$("#oddsAuto").addEventListener("click", () => { $("#oddsStop").value = ""; $("#oddsTarget").value = ""; renderOdds(); });
+$("#oddsPlan").addEventListener("click", async () => {
+  const r = ODDS.last, sz = ODDS.size;
+  if (!r || !sz || !sz.qty) { $("#oddsPlanOut").textContent = "先算出仓位再记"; return; }
+  try {
+    await api("/api/plans/log", { method: "POST", body: JSON.stringify({
+      account: $("#oddsAcct").value, symbol: state.symbol.symbol, side: r.side, qty: sz.qty,
+      note: `持有 ${r.horizon} 日 · 止损 ${pc(r.stop)} · 止盈 ${pc(r.target)} · 胜率 ${pc(r.pWin)} · 净期望 ${spc(r.evNet)}`,
+      verdict: r.verdict }) });
+    $("#oddsPlanOut").textContent = "已记为计划：3 天内同代码成交会被判为计划内";
+  } catch (e) { $("#oddsPlanOut").textContent = window.ST_STATIC ? "静态站只读：请在本机服务上记录计划" : "记录失败：" + e.message; }
+});
 
 $("#watchBtn").addEventListener("click", async () => {
   if (!state.symbol) return;
@@ -1043,7 +1202,7 @@ function renderMetrics(m) {
   $("#mxHero").innerHTML = hero.map(([k, v, s, cls]) => `
     <div class="kpi"><div class="k">${k}</div><div class="v ${cls}">${v}</div><div class="s">${s}</div></div>`).join("");
 
-  const realizedLabel = { futu_main: "已实现（1599 事件）", poems_sg: "已实现（旧户台账）", poems_id: "已实现（平仓批次）" };
+  const realizedLabel = { futu_main: "已实现（综合户事件）", poems_sg: "已实现（旧户台账）", poems_id: "已实现（平仓批次）" };
   $("#mxAccounts").innerHTML = accs.map(a => {
     const life = a.lifetime_usd;
     const rows = [
@@ -1120,7 +1279,7 @@ function renderMetrics(m) {
   const buckets = [
     ["外部存入", st.deposit?.usd, "银行转存", "in"],
     ["外部取出", st.withdraw?.usd, "银行转取", "out"],
-    ["同号资产迁移/换汇", st.migration?.usd, "1599 内部 USD/HKD 互转净额（非入金）", st.migration?.usd >= 0 ? "in" : "out"],
+    ["同号资产迁移/换汇", st.migration?.usd, "综合户内部 USD/HKD 互转净额（非入金）", st.migration?.usd >= 0 ? "in" : "out"],
     ["交易净额", st.trading_net?.usd, `成交 ${nf0.format(st.trade_count || 0)} 笔（买卖+费用）`, st.trading_net?.usd >= 0 ? "in" : "out"],
     ["股息与税", st.income?.usd, "现金分红 - 预扣税", st.income?.usd >= 0 ? "in" : "out"],
     ["利息/融券", st.cost?.usd, "融资利息 + 融券费", "out"],
@@ -1135,7 +1294,7 @@ function renderMetrics(m) {
       <div class="mx-bar"><i class="${dir === "out" ? "neg" : ""}" style="width:${Math.min(100, Math.abs(v || 0) / maxAbs * 100)}%"></i></div>
     </div>`).join("");
 
-  $("#mxStTag").textContent = `富途 1599 · ${st.rows ? nf0.format(st.rows) : 0} 行 · ${(st.period_start || "").slice(0, 10)} 起`;
+  $("#mxStTag").textContent = `富途 综合户 · ${st.rows ? nf0.format(st.rows) : 0} 行 · ${(st.period_start || "").slice(0, 10)} 起`;
   const api = m.recon_api || {};
   if ($("#mxApiTag")) {
     if (api.rows) {
@@ -1456,6 +1615,7 @@ async function loadInsights() {
     loadStory();
     loadPoems();
     loadPoemsSg();
+    loadAttribution();
     renderHygiene(hyg);
     renderTimeline(ins.timeline);
     renderProfile(ins.profile);
@@ -1464,6 +1624,157 @@ async function loadInsights() {
     renderRisks(ins.risks);
     setStatus("分析完成 · " + (ins.as_of || "").slice(11));
   } catch (e) { banner("分析失败：" + e.message); }
+}
+
+/* ============ 状态灯：纪律 / 同步新鲜度 / 计划外交易 ============ */
+async function loadAlerts() {
+  const get = p => api(p).catch(() => null);
+  const [disc, sync, plan] = await Promise.all([get("/api/discipline"), get("/api/sync/status"), get("/api/plans")]);
+  let meta = null;
+  if (window.ST_STATIC) {
+    try { meta = await (await fetch("snapshot-meta.json?t=" + Date.now(), { cache: "no-store" })).json(); } catch (e) { /* 忽略 */ }
+  }
+  renderAlerts(disc, sync, plan, meta);
+}
+
+function renderAlerts(disc, sync, plan, meta) {
+  const rows = [];
+  // 1) 数据新鲜度：静态站按快照生成时间算（导出时的 age 到了浏览器里已经过时）
+  let ageH = sync ? sync.age_hours : null;
+  let when = sync && sync.last ? (sync.last.last_ok_at || sync.last.finished) : null;
+  if (meta && meta.generated_at) {
+    ageH = (Date.now() - new Date(meta.generated_at).getTime()) / 3600000;
+    when = meta.generated_at;
+  }
+  const syncLights = ((sync && sync.lights) || []).filter(l => !(meta && /没有成功同步/.test(l.text)));
+  if (ageH != null && ageH > 36) {
+    syncLights.unshift({ level: "danger", text: `数据已 ${(ageH / 24).toFixed(1)} 天没有更新（最后成功 ${(when || "").slice(0, 16).replace("T", " ")}）` });
+  }
+  if (syncLights.length) {
+    const lv = syncLights.some(l => l.level === "danger") ? "danger" : "warn";
+    rows.push(`<div class="alert-row ${lv}"><span class="a-title">数据同步</span>
+      <div class="a-items">${syncLights.map(l => chip(l.text, l.level)).join("")}</div></div>`);
+  }
+  // 2) 纪律：超限项逐条列出
+  if (disc && disc.rules) {
+    const bad = disc.rules.filter(r => r.status === "danger" || r.status === "warn")
+      .sort((a, b) => (a.status === "danger" ? 0 : 1) - (b.status === "danger" ? 0 : 1));
+    if (bad.length) {
+      const lv = bad.some(r => r.status === "danger") ? "danger" : "warn";
+      rows.push(`<div class="alert-row ${lv}"><span class="a-title">纪律红灯 ${bad.length} 项</span>
+        <div class="a-items">${bad.map(r => chip(`${r.label}：${r.actual.split("（")[0]}（上限 ${r.limit}）`, r.status)).join("")}</div>
+        <a class="a-link" href="#" data-goview="analysis">查看纪律检查 →</a></div>`);
+    }
+  }
+  // 3) 计划外交易
+  if (plan && plan.unplanned) {
+    rows.push(`<div class="alert-row warn"><span class="a-title">计划外成交 ${plan.unplanned} 笔</span>
+      <div class="a-items">${chip(`自 ${(plan.since || "").slice(0, 10)} 起 ${plan.trades} 笔成交，计划内 ${plan.planned} 笔`, "info")}</div>
+      <a class="a-link" href="#" data-goview="analysis">查看明细 →</a></div>`);
+  }
+  if (!rows.length) {
+    const fresh = ageH == null ? "" : ` · 数据 ${ageH < 1 ? "1 小时内" : Math.round(ageH) + " 小时前"}更新`;
+    rows.push(`<div class="alert-row"><span class="a-title">状态正常</span><span class="muted">纪律全部通过${fresh}</span></div>`);
+  }
+  const el = $("#alertStrip");
+  el.innerHTML = rows.join("");
+  $$("[data-goview]", el).forEach(a => a.addEventListener("click", e => { e.preventDefault(); goView(a.dataset.goview); }));
+}
+
+/* ============ 交易归因 ============ */
+async function loadAttribution() {
+  $("#attrHint").textContent = "计算中…（首次需拉指数行情，约 10–30 秒）";
+  try {
+    const [a, p] = await Promise.all([api("/api/attribution"), api("/api/plans").catch(() => null)]);
+    renderAttribution(a);
+    renderPlans(p);
+    $("#attrHint").textContent = "更新于 " + (a.as_of || "").slice(0, 16).replace("T", " ");
+  } catch (e) {
+    $("#attrHint").textContent = "载入失败：" + e.message;
+  }
+}
+
+function attrTable(rows, head) {
+  const pct0 = v => v == null ? "—" : (v * 100).toFixed(0) + "%";
+  return `<table class="grid compact"><thead><tr><th>${head}</th><th class="num">笔数</th><th class="num">胜率</th>
+    <th class="num">赔率</th><th class="num">期望/笔</th><th class="num">合计 USD</th></tr></thead><tbody>
+    ${(rows || []).map(r => `<tr><td>${r.key}</td><td class="num">${r.n}</td><td class="num">${pct0(r.win_rate)}</td>
+      <td class="num">${r.payoff == null ? "—" : r.payoff.toFixed(2)}</td>
+      <td class="num ${signCls(r.expectancy)}">${r.expectancy == null ? "—" : signed2(r.expectancy)}</td>
+      <td class="num ${signCls(r.pnl_usd)}">${signed2(r.pnl_usd)}</td></tr>`).join("")}</tbody></table>`;
+}
+
+function renderAttribution(a) {
+  const bt = a.by_type || {};
+  if (bt.error) {
+    $("#attrGroups").innerHTML = `<p class="muted">归因计算失败：${bt.error}</p>`;
+  } else {
+    $("#attrFindings").innerHTML = (bt.findings || []).map(t => `<li>${t}</li>`).join("");
+    const groups = [["direction", "方向"], ["instrument", "品种"], ["holding", "持有期"], ["market", "市场"], ["account", "账户"]];
+    $("#attrGroups").innerHTML = groups.map(([k, t]) =>
+      `<div class="attr-card"><h4>按${t}</h4>${attrTable(bt[k], t)}</div>`).join("");
+    $("#attrCoverage").textContent = bt.coverage || "";
+    const w = bt.worst_symbols || [];
+    $("#attrWorst").innerHTML = `<thead><tr><th>代码</th><th class="num">笔数</th><th class="num">胜率</th>
+      <th class="num">期望/笔</th><th class="num">合计 USD</th></tr></thead><tbody>${w.map(r =>
+      `<tr><td>${r.key}</td><td class="num">${r.n}</td><td class="num">${(r.win_rate * 100).toFixed(0)}%</td>
+       <td class="num ${signCls(r.expectancy)}">${signed2(r.expectancy)}</td>
+       <td class="num ${signCls(r.pnl_usd)}">${signed2(r.pnl_usd)}</td></tr>`).join("")}</tbody>`;
+  }
+
+  const c = a.costs || {};
+  if (!c.error) {
+    const cats = Object.keys(c.by_category || {});
+    $("#costHint").textContent = `合计成本 ${money2(c.total)} USD`;
+    $("#costTable").innerHTML = `<thead><tr><th>年份</th>${cats.map(k => `<th class="num">${k}</th>`).join("")}
+      <th class="num">成本合计</th><th class="num">可归因盈亏</th><th class="num">成本/|盈亏|</th></tr></thead><tbody>
+      ${(c.years || []).map(y => `<tr><td>${y.year}</td>${cats.map(k => `<td class="num">${money2(y.costs[k] || 0)}</td>`).join("")}
+        <td class="num down">${money2(y.total)}</td><td class="num ${signCls(y.pnl_attributable)}">${(!y.pnl_attributable && y.cost_vs_pnl == null) ? '<span class="muted" title="该年只有 6519/9461 段成交，无法逐笔归因">不可归因</span>' : signed2(y.pnl_attributable)}</td>
+        <td class="num">${y.cost_vs_pnl == null ? "—" : (y.cost_vs_pnl * 100).toFixed(0) + "%"}</td></tr>`).join("")}</tbody>`;
+    $("#costNote").textContent = c.note || "";
+  } else { $("#costNote").textContent = "成本计算失败：" + c.error; }
+
+  const b = a.benchmark || {};
+  if (!b.error) {
+    const items = [["净外部投入", money2(b.net_in_usd), `${b.flows} 笔存取，自 ${b.first || "—"}`, ""],
+      ["富途实际权益", money2(b.futu_equity_usd), `盈亏 ${signed2(b.actual_pnl_usd)}`, signCls(b.actual_pnl_usd)]];
+    (b.benchmarks || []).forEach(x => {
+      if (x.value_usd == null) { items.push([`改买 ${x.symbol}`, "—", x.error || "无行情", ""]); return; }
+      items.push([`改买 ${x.symbol}`, money2(x.value_usd), `盈亏 ${signed2(x.pnl_usd)} · 实际差 ${signed2(x.vs_actual_usd)}`, signCls(x.vs_actual_usd)]);
+    });
+    $("#benchKpis").innerHTML = items.map(([k, v, s, cls]) =>
+      `<div class="kpi"><div class="k">${k}</div><div class="v">${v}</div><div class="s ${cls}">${s}</div></div>`).join("");
+    $("#benchNote").textContent = b.note || "";
+  } else { $("#benchNote").textContent = "基准对比失败：" + b.error; }
+
+  const d = a.indonesia || {};
+  if (!d.error) {
+    const syms = d.stocks || [];
+    const corr = (s) => { const i = syms.indexOf(s); return i < 0 ? [] : (d.corr_matrix || [])[i] || []; };
+    $("#idTable").innerHTML = `<thead><tr><th>代码</th><th>类型</th><th class="num">数量</th><th class="num">价格 IDR</th>
+      <th class="num">市值 USD</th><th class="num">权重</th><th class="num">与 IHSG 相关</th>${syms.map(s => `<th class="num">ρ ${s}</th>`).join("")}</tr></thead><tbody>
+      ${(d.positions || []).map(r => `<tr><td>${r.symbol}</td><td>${r.kind}</td><td class="num">${nf0.format(r.qty)}</td>
+        <td class="num">${r.price_idr == null ? "—" : nf.format(r.price_idr)}</td><td class="num">${money2(r.value_usd)}</td>
+        <td class="num">${r.weight == null ? "—" : (r.weight * 100).toFixed(1) + "%"}</td>
+        <td class="num">${r.corr_ihsg == null ? "—" : r.corr_ihsg.toFixed(2)}</td>
+        ${syms.map((s, j) => { const v = corr(r.symbol)[j]; return `<td class="num">${v == null ? "" : v.toFixed(2)}</td>`; }).join("")}</tr>`).join("")}</tbody>`;
+    const fx = d.fx_sensitivity || {};
+    $("#idHint").textContent = `合计 ${money2(d.total_usd)} USD（含现金 ${nf0.format(d.cash_idr || 0)} IDR）`;
+    $("#idNote").textContent = `IDR 贬值 5% → 折美元 ${signed2(fx.idr_minus_5pct_usd)}；贬值 10% → ${signed2(fx.idr_minus_10pct_usd)}。` +
+      ` 股票部分年化波动 ${d.stock_vol_annual == null ? "—" : (d.stock_vol_annual * 100).toFixed(1) + "%"}` +
+      `（IHSG ${d.ihsg_vol_annual == null ? "—" : (d.ihsg_vol_annual * 100).toFixed(1) + "%"}），beta ${d.beta_ihsg ?? "—"}。` + (d.note ? " " + d.note : "");
+  } else { $("#idNote").textContent = "印尼仓位计算失败：" + d.error; }
+}
+
+function renderPlans(p) {
+  if (!p) { $("#planHint").textContent = "—"; $("#planTable").innerHTML = ""; return; }
+  $("#planHint").textContent = p.trades
+    ? `自 ${(p.since || "").slice(0, 10)} 起 ${p.trades} 笔成交：计划内 ${p.planned} · 计划外 ${p.unplanned}（已记录计划 ${p.plans_logged} 次）`
+    : `追踪自 ${(p.since || "尚未开始").slice(0, 10)}，还没有新成交（已记录计划 ${p.plans_logged} 次）`;
+  const r = p.recent_unplanned || [];
+  $("#planTable").innerHTML = r.length ? `<thead><tr><th>时间</th><th>类型</th><th>代码</th><th class="num">金额</th></tr></thead><tbody>
+    ${r.map(x => `<tr><td>${(x.occurred_at || "").slice(0, 16)}</td><td>${x.trade_type}</td><td>${x.symbol}</td>
+      <td class="num">${money2(x.amount)} ${x.ccy}</td></tr>`).join("")}</tbody>` : "";
 }
 
 function renderDiscipline(d) {

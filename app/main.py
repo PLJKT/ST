@@ -13,8 +13,9 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import (config, db, discipline, edit, hygiene, insights, market, metrics,
-               poems, poems_sg, portfolio, risk, screener, seed, statement, story)
+from . import (attribution, config, db, discipline, edit, hygiene, insights, market, metrics,
+               plans, poems, poems_sg, portfolio, risk, screener, seed, statement, story,
+               syncstatus)
 
 def _fix_nonfinite(obj):
     """把 NaN / ±Inf 变成 null。
@@ -304,6 +305,8 @@ def simulate(body: SimBody):
     res = portfolio.simulate(body.account, body.symbol, body.qty)
     if res.get("error"):
         raise HTTPException(status_code=400, detail=res)
+    plans.log_plan(body.account, body.symbol, "BUY" if (body.qty or 0) >= 0 else "SELL",
+                   abs(body.qty or 0), "simulate")
     return res
 
 
@@ -429,8 +432,47 @@ class CheckBody(BaseModel):
 
 @app.post("/api/positions/check")
 def discipline_check(body: CheckBody):
-    return _wrap(discipline.check, body.account, body.symbol, body.side or "LONG",
-                 body.qty or 0, body.avg_cost or 0, body.price, body.exclude_id)
+    res = _wrap(discipline.check, body.account, body.symbol, body.side or "LONG",
+                body.qty or 0, body.avg_cost or 0, body.price, body.exclude_id)
+    worst = next((lv for lv in ("danger", "warn", "pass")
+                  if any(c.get("level") == lv for c in res.get("checks") or [])), "")
+    plans.log_plan(body.account, body.symbol, body.side or "LONG", body.qty or 0, "check", worst)
+    return res
+
+
+# ============ 计划 vs 实际 / 同步状态 / 交易归因 ============
+@app.get("/api/plans")
+def plans_summary():
+    return _json_safe(plans.summary())
+
+
+class PlanBody(BaseModel):
+    account: Optional[str] = ""
+    symbol: str
+    side: str = "LONG"
+    qty: float = 0
+    note: Optional[str] = ""
+    verdict: Optional[str] = ""
+
+
+@app.post("/api/plans/log")
+def plans_log(body: PlanBody):
+    """选股页「多空胜率」→ 记为交易计划；每日同步用它判断成交是否计划内。"""
+    ok = plans.log_plan(body.account or "", body.symbol, body.side, body.qty, "odds",
+                        body.verdict or "", body.note or "")
+    if not ok:
+        raise HTTPException(status_code=500, detail={"error": "plan_log_failed", "message": "计划写入失败"})
+    return {"ok": True}
+
+
+@app.get("/api/sync/status")
+def sync_status():
+    return _json_safe(syncstatus.status())
+
+
+@app.get("/api/attribution")
+def attribution_view():
+    return _json_safe(attribution.report())
 
 
 # ============ 盘面 / 逐仓止盈止损 / 对冲与回本 ============

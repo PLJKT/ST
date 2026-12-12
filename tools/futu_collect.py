@@ -34,7 +34,15 @@ def save_token(tok):
     json.dump(tok, open(TOKEN_FILE, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
 
 
+class TokenExpired(RuntimeError):
+    """refresh_token 失效：只能人工重新授权（tools/futu_auth.py）。"""
+
+
 def refresh(tok):
+    # refresh_issued_at = 浏览器授权（futu_auth.py）的时间。富途的 refresh_token 是绝对 14 天寿命，
+    # 刷新 access_token 不会延长它（11-16 授权 → 11-30 失效，中间每天都刷新过），所以这里绝不改它。
+    if not tok.get("refresh_issued_at"):
+        tok["refresh_issued_at"] = tok.get("obtained_at") or int(time.time())
     form = urllib.parse.urlencode({
         "grant_type": "refresh_token",
         "refresh_token": tok["refresh_token"],
@@ -42,8 +50,14 @@ def refresh(tok):
     }).encode()
     req = urllib.request.Request(BASE + "/oauth2/token", data=form, method="POST",
                                  headers={"Content-Type": "application/x-www-form-urlencoded"})
-    with urllib.request.urlopen(req, timeout=30) as r:
-        new = json.loads(r.read().decode())
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            new = json.loads(r.read().decode())
+    except urllib.error.HTTPError as e:
+        body = e.read().decode(errors="replace")[:300]
+        if e.code in (400, 401, 403):
+            raise TokenExpired(f"refresh_token 已失效（HTTP {e.code}）：{body}") from e
+        raise
     tok["access_token"] = new["access_token"]
     tok["expires_in"] = new.get("expires_in", 7200)
     tok["obtained_at"] = int(time.time())
@@ -172,11 +186,14 @@ def main():
     args = ap.parse_args()
 
     tok = load_token()
-    if time.time() - tok.get("obtained_at", 0) > tok.get("expires_in", 7200) - 300:
-        tok = refresh(tok)
-        print("token 已刷新")
-
-    out = collect(tok, args.days, args.since)
+    try:
+        if time.time() - tok.get("obtained_at", 0) > tok.get("expires_in", 7200) - 300:
+            tok = refresh(tok)
+            print("token 已刷新")
+        out = collect(tok, args.days, args.since)
+    except TokenExpired as e:
+        print("TOKEN_EXPIRED", e)
+        raise SystemExit(3)
     if args.check:
         summarize(out)
         return

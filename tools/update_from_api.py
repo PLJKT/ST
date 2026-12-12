@@ -94,22 +94,29 @@ def main() -> int:
     generated = raw.get("generated_at") or ""
     logs = raw.get("cash_logs") or []
 
+    db.init_db()  # 确保隔离区等新表存在
     rows = []
     unknown = []
+    quarantine = []   # 进隔离区的原始行：不猜类型，也不阻塞其余行入账
+
+    def _q(r, name, reason):
+        unknown.append(f"{name} ({reason})" if reason != "类型未映射" else name)
+        quarantine.append((r, name, reason))
+
     for r in logs:
         name = (r.get("transaction_name") or "").strip()
         t = TYPE_MAP.get(name)
         if not t:
-            unknown.append(name)
+            _q(r, name, "类型未映射")
             continue
         bal, ccy = _parse_balance(r.get("balance"))
         if bal is None or not ccy:
-            unknown.append(f"{name} (余额无法解析)")
+            _q(r, name, "余额无法解析")
             continue
         try:
             ts = datetime.strptime(r["created_time"], "%m/%d/%Y %H:%M:%S")
         except (KeyError, ValueError):
-            unknown.append(f"{name} (时间无法解析)")
+            _q(r, name, "时间无法解析")
             continue
         rows.append({
             "trade_type": t, "symbol": (r.get("symbol") or "").strip(),
@@ -140,6 +147,36 @@ def main() -> int:
             print("   -", u)
     from collections import Counter
     print("待补行类型：", dict(Counter(f"{r['trade_type']}/{r['ccy']}" for r in new_rows)))
+
+    # ── 隔离区：只收 CSV 分界之后的行（之前的历史由 CSV 台账负责）──
+    def _qts(r):
+        try:
+            return datetime.strptime(r.get("created_time") or "", "%m/%d/%Y %H:%M:%S").strftime("%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            return ""
+    known_q = {x["id"] for x in db.query("SELECT id FROM cash_flows_pending")}
+    fresh_q = []
+    for r, name, reason in quarantine:
+        ts = _qts(r)
+        if ts and ts <= csv_end:
+            continue
+        qid = hashlib.sha1(json.dumps(r, sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:16]
+        if qid in known_q:
+            continue
+        fresh_q.append((qid, r, name, reason, ts))
+    open_q = db.one("SELECT COUNT(*) AS n FROM cash_flows_pending WHERE resolved=0")["n"] + len(fresh_q)
+    print(f"隔离区：新增 {len(fresh_q)} 行，未处理合计 {open_q} 行")
+    if not args.dry_run and fresh_q:
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with db.db() as conn:
+            for qid, r, name, reason, ts in fresh_q:
+                conn.execute(
+                    "INSERT OR IGNORE INTO cash_flows_pending"
+                    "(id,account_id,transaction_name,reason,symbol,amount,balance,occurred_at,raw,first_seen,resolved)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,?,0)",
+                    (qid, ACCOUNT, name, reason, (r.get("symbol") or "").strip(),
+                     str(r.get("cash_change") or ""), str(r.get("balance") or ""), ts,
+                     json.dumps(r, ensure_ascii=False), now))
 
     src = os.path.basename(SNAPSHOT)
     if not args.dry_run and new_rows:
@@ -181,7 +218,9 @@ def main() -> int:
             "id": f"{ACCOUNT}:{sym}:L", "symbol": sym, "market": market,
             "ccy": (p.get("currency") or "USD").upper(),
             "qty": abs(qty), "side": "SHORT" if qty < 0 else "LONG",
-            "avg_cost": abs(float(p.get("cost") or 0)),
+            # 成本价保留券商原样：富途在「累计已实现 > 剩余持仓成本」时会给出负成本，
+            # 取绝对值会把这部分盈亏算错（SQQQ 曾因此少算 32.76 USD 并显示成 0.33 的正成本）
+            "avg_cost": float(p.get("cost") or 0),
             "st_price": float(p.get("price") or 0),
             "name": p.get("name") or "",
         })

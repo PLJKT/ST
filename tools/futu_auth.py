@@ -108,6 +108,8 @@ def main() -> int:
         "token_type": new.get("token_type", "Bearer"),
         "expires_in": new.get("expires_in", 7200),
         "obtained_at": int(time.time()),
+        # refresh_token 的签发时间：只在浏览器授权时写，采集器刷新 access_token 不会动它
+        "refresh_issued_at": int(time.time()),
     })
     os.makedirs(SECRETS, exist_ok=True)
     json.dump(tok, open(TOKEN_FILE, "w", encoding="utf-8"), ensure_ascii=False, indent=2)

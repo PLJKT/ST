@@ -28,10 +28,26 @@ ROOT = Path(__file__).resolve().parent.parent
 DATA = ROOT / "data"
 MANIFEST = DATA / "manifest.json"
 
-# 不进清单的：清单自身、以及运行期临时文件
-EXCLUDE_DIRS = {"__pycache__"}
+# 不进清单的：清单自身、运行期文件、不进 Git 的本地文件
+#   - st.db 及其备份：不再入库，由 data/snapshot/*.csv + tools/restore_db.py 重建（重建库字节级不同，不能按哈希比）
+#   - logs/：运行日志与状态，每天都变
+#   - futu_api/futu_api_*.json：每日时间戳副本只留本机，仓库只跟踪 latest.json
+EXCLUDE_DIRS = {"__pycache__", "logs"}
 EXCLUDE_FILES = {"manifest.json"}
 EXCLUDE_SUFFIX = (".db-wal", ".db-shm")
+
+
+def is_excluded(rel: str) -> bool:
+    """rel 是相对 data/ 的路径（posix）。manifest_data 与 verify_data 共用这一条规则。"""
+    name = rel.rsplit("/", 1)[-1]
+    top = rel.split("/", 1)[0] if "/" in rel else ""
+    if name in EXCLUDE_FILES or name.endswith(EXCLUDE_SUFFIX) or top in EXCLUDE_DIRS:
+        return True
+    if name == "st.db" or name.startswith("st.db.bak"):
+        return True
+    if rel.startswith("futu_api/futu_api_"):
+        return True
+    return False
 
 TEXT_SUFFIX = {".csv", ".txt", ".json", ".md", ".py", ".js", ".html", ".css", ".bat", ".log", ".yaml", ".yml"}
 
@@ -60,11 +76,9 @@ def main() -> int:
     for path in sorted(DATA.rglob("*")):
         if not path.is_file():
             continue
-        if path.name in EXCLUDE_FILES or path.name.endswith(EXCLUDE_SUFFIX):
-            continue
         rel = path.relative_to(DATA).as_posix()
         top = rel.split("/")[0] if "/" in rel else rel
-        if top in EXCLUDE_DIRS:
+        if is_excluded(rel):
             continue
         size = path.stat().st_size
         digest, mode = sha256_file(path)

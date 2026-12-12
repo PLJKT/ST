@@ -62,6 +62,22 @@ RE_BCA = re.compile(r"(?i)\bBCA\b[\s:：-]*\d{6,}")
 
 PLACEHOLDER = "***"
 
+# ---- 3b. 子账户尾号 → 描述性标签（只作用于导出数据里的字符串值，不碰数字）----
+# 前后都不能是数字、小数点、千分位逗号，所以 1,599.00 / 15994100.0 这类金额不会被误伤。
+SUBACCT_LABELS = [
+    (re.compile(r"(?<![\d.,])6519(?![\d.,])"), "美股户"),
+    (re.compile(r"(?<![\d.,])9461(?![\d.,])"), "港股户"),
+    (re.compile(r"(?<![\d.,])1599(?![\d.,])"), "综合户"),
+]
+
+
+def label_subaccounts(s: str) -> str:
+    if not isinstance(s, str):
+        return s
+    for pat, label in SUBACCT_LABELS:
+        s = pat.sub(label, s)
+    return s
+
 
 def _basename(path: str) -> str:
     clean = path.replace("/", "\\")
@@ -103,7 +119,7 @@ def redact_payload(obj: Any) -> Any:
     if isinstance(obj, list):
         return [redact_payload(x) for x in obj]
     if isinstance(obj, str):
-        return scrub_text(obj)
+        return label_subaccounts(scrub_text(obj))
     return obj
 
 

@@ -27,8 +27,10 @@ ROOT = Path(__file__).resolve().parent.parent
 DB = ROOT / "data" / "st.db"
 OUT = ROOT / "data" / "snapshot"
 
-# 纯缓存/可再生表不进入仓库快照（行情、汇率、基本面），避免把第三方行情无限堆积。
-SKIP_TABLES = {"quotes", "fundamentals", "fx_cache", "daily_closes", "symbol_stats", "watchlist"}
+# 纯缓存表不进入仓库快照（行情、汇率、基本面、收盘价），避免把第三方行情无限堆积。
+# 其余表全部导出：data/st.db 本身不再进 Git，tools/restore_db.py 用这些 CSV 原样重建数据库。
+SKIP_TABLES = {"quotes", "fundamentals", "fx_cache", "daily_closes"}
+NULL = r"\N"   # NULL 与空字符串必须区分（quality IS NULL 与 '' 在口径里含义不同）
 
 
 def sha256_file(path: Path) -> str:
@@ -74,7 +76,7 @@ def main() -> int:
             w = csv.writer(f)
             w.writerow(cols)
             for row in rows:
-                w.writerow(["" if row[c] is None else row[c] for c in cols])
+                w.writerow([NULL if row[c] is None else row[c] for c in cols])
         manifest["tables"][name] = {
             "csv": f"data/snapshot/{name}.csv",
             "rows": len(rows),

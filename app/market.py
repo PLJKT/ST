@@ -221,6 +221,8 @@ INFO_FIELDS = [
     "revenueGrowth", "earningsGrowth", "currentPrice", "fiftyTwoWeekHigh",
     "fiftyTwoWeekLow", "averageVolume", "beta", "sharesOutstanding", "trailingEps",
     "bookValue", "totalRevenue", "freeCashflow", "heldPercentInsiders",
+    # 做空可行性 / 借券成本估算用（odds.js）
+    "shortPercentOfFloat", "shortRatio", "quoteType", "averageDailyVolume10Day",
 ]
 
 

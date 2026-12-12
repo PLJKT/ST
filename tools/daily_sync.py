@@ -1,27 +1,35 @@
 # -*- coding: utf-8 -*-
-"""每日自动同步：富途 OpenAPI → 台账 → 静态站 → 双仓库推送。
+"""每日自动同步：富途 OpenAPI → 台账 → 纪律/计划核对 → 静态站 → 双仓库推送。
 
-一条命令跑完整条链，任何一步失败即停，不会把半成品发布出去：
-  1. tools/futu_collect.py   拉最新流水/持仓快照，写 data/futu_api/latest.json
-  2. tools/update_from_api.py 把新流水与持仓并入 data/st.db（幂等）
-  3. 确保本机 8300 服务在跑（当前源码起的进程）
-  4. tools/export_static.py   重算指标、导出 docs/
-  5. tools/redact_audit.py    脱敏扫描，必须 PASS
-  6. tools/publish_public.py  生成公开镜像
-  7. git commit + push（私有 ST-archive、公开 ST 各一次）
+一条命令跑完整条链，任何一步失败即停，不会把半成品发布出去；失败、token 将到期、
+纪律超限、计划外交易都会通过 app/notify.py 推送（Windows 通知 + 可选 Telegram/邮件/Webhook）：
+  0. 检查富途授权剩余天数（≤3 天提醒）
+  1. tools/futu_collect.py    拉最新流水/持仓快照（退出码 3 = refresh_token 已失效）
+  2. tools/update_from_api.py 新流水与持仓并入 data/st.db；认不出的流水进隔离区，不阻塞
+  3. app.plans.audit()        新成交逐笔对上「模拟/预检」计划，标出计划外交易
+  4. 确保本机 8300 服务在跑（当前源码起的进程）
+  5. /api/discipline          纪律体检，超限即推送
+  6. tools/export_static.py   重算指标、导出 docs/，再生成 NUMBERS.md
+  7. tools/redact_audit.py    脱敏扫描，必须 PASS
+  8. tools/publish_public.py  生成公开镜像
+  9. 数据收尾：WAL checkpoint → 表快照 CSV → manifest → verify_data → 不变量测试（tests/）
+ 10. git commit + push（私有 ST-archive、公开 ST 各一次）
 
 用法：
     python -X utf8 tools/daily_sync.py                # 正式跑
     python -X utf8 tools/daily_sync.py --dry-run      # 只拉取与核对，不写不发布
     python -X utf8 tools/daily_sync.py --no-push      # 本地更新，不推远端
+    python -X utf8 tools/daily_sync.py --no-notify    # 不推送（只写 alerts.jsonl）
 
-日志：data/logs/daily_sync_YYYYMMDD_HHMMSS.log，状态：data/logs/last_status.json
+日志：data/logs/daily_sync_YYYYMMDD_HHMMSS.log，状态：data/logs/last_status.json，告警：data/logs/alerts.jsonl
 """
 from __future__ import annotations
 
 import argparse
 import json
 import os
+import re
+import sqlite3
 import subprocess
 import sys
 import time
@@ -30,15 +38,22 @@ from datetime import datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from app import notify, syncstatus  # noqa: E402  (只依赖标准库与 app.db)
+
 PUBLIC = Path(os.environ.get("ST_PUBLIC", str(ROOT.parent / "ST-public")))
 PY = Path(sys.executable)
 GIT = os.environ.get("ST_GIT", r"C:\Program Files\Git\cmd\git.exe")
 BASE = os.environ.get("ST_BASE", "http://127.0.0.1:8300")
+TOKEN_WARN_DAYS = 3
 
 STATE = ROOT / "data" / "logs"
 STATE.mkdir(parents=True, exist_ok=True)
 stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
 LOGFILE = STATE / f"daily_sync_{stamp}.log"
+
+NOTIFY = True
+status: dict = {}
 
 
 def log(msg: str) -> None:
@@ -48,15 +63,45 @@ def log(msg: str) -> None:
         f.write(line + "\n")
 
 
-def run(args: list[str], timeout: int = 600) -> tuple[int, str]:
+def alert(title: str, body: str, level: str = "warn") -> None:
+    rec = notify.send(title, body, level, dry=not NOTIFY)
+    log(f"告警[{level}] {title} → {rec.get('channels') or '仅记录'}")
+    status.setdefault("alerts", []).append({"level": level, "title": title})
+
+
+def run(args: list, timeout: int = 600) -> tuple[int, str]:
     log("执行：" + " ".join(str(a) for a in args))
     p = subprocess.run([str(a) for a in args], cwd=str(ROOT), capture_output=True,
                        text=True, encoding="utf-8", errors="replace", timeout=timeout)
     out = (p.stdout or "") + (p.stderr or "")
     for line in out.splitlines():
-        if any(k in line for k in ("完成：", "已写入", "待补", "PASS", "跳过", "镜像已生成", "失败")):
+        if any(k in line for k in ("完成：", "已写入", "待补", "PASS", "FAIL", "跳过", "镜像已生成",
+                                   "失败", "隔离区", "TOKEN_EXPIRED")):
             log("  " + line.strip())
+    if p.returncode != 0:  # 失败时把最后几行原样留在日志里，下次不用猜原因
+        for line in out.strip().splitlines()[-15:]:
+            log("  | " + line)
     return p.returncode, out
+
+
+def save_status() -> None:
+    (STATE / "last_status.json").write_text(json.dumps(status, ensure_ascii=False, indent=1), encoding="utf-8")
+
+
+def fail(code: str, msg: str, next_action: str = "", level: str = "danger") -> int:
+    log(msg)
+    status.update({"ok": False, "error": code, "finished": datetime.now().isoformat(timespec="seconds")})
+    if next_action:
+        status["next_action"] = next_action
+    save_status()
+    body = msg + (f"\n下一步：{next_action}" if next_action else "") + f"\n日志：{LOGFILE.name}"
+    alert(f"每日同步失败（{code}）", body, level)
+    return 1
+
+
+def get_json(path: str, timeout: int = 120):
+    with urllib.request.urlopen(f"{BASE}{path}", timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8"))
 
 
 def service_up() -> bool:
@@ -67,11 +112,36 @@ def service_up() -> bool:
         return False
 
 
+def _server_is_stale() -> bool:
+    """服务进程比 app/*.py 旧 → 跑的是旧代码（2026-11-20 就因此把旧算法导进了快照）。"""
+    try:
+        up = float(get_json("/api/health", 30).get("uptime_sec") or 0)
+    except Exception:
+        return False
+    started = time.time() - up
+    newest = max(p.stat().st_mtime for p in (ROOT / "app").glob("*.py"))
+    return newest > started + 1
+
+
+def _stop_listener() -> None:
+    if sys.platform != "win32":
+        return
+    ps = ("Get-NetTCPConnection -LocalPort 8300 -State Listen -ErrorAction SilentlyContinue | "
+          "Select-Object -Expand OwningProcess -Unique | ForEach-Object { Stop-Process -Id $_ -Force }")
+    subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+                   capture_output=True, timeout=60, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    time.sleep(3)
+
+
 def ensure_service() -> bool:
     if service_up():
-        log("8300 服务已在跑")
-        return True
-    log("8300 未监听，用当前源码启动")
+        if not _server_is_stale():
+            log("8300 服务已在跑（代码为最新）")
+            return True
+        log("8300 服务启动早于 app/ 最近一次改动，重启以加载新代码")
+        _stop_listener()
+    else:
+        log("8300 未监听，用当前源码启动")
     subprocess.Popen([str(PY), "-X", "utf8", "server.py"], cwd=str(ROOT),
                      stdout=open(STATE / "server.out.log", "a", encoding="utf-8"),
                      stderr=open(STATE / "server.err.log", "a", encoding="utf-8"),
@@ -85,68 +155,163 @@ def ensure_service() -> bool:
     return False
 
 
+def check_token() -> None:
+    tk = syncstatus.token_info()
+    if not tk.get("found"):
+        log("未找到 secrets/futu_token.json，跳过授权有效期检查")
+        return
+    if tk.get("days_left") is None:
+        log(f"授权有效期读取失败：{tk.get('error')}")
+        return
+    left = tk["days_left"]
+    status["token_days_left"] = left
+    log(f"富途授权签发于 {tk['issued_at']}，到期 {tk['expires_at']}，剩余 {left:.1f} 天"
+        + ("" if tk.get("exact") else "（旧 token 无签发时间，按最近一次取得时间估算）"))
+    if left <= TOKEN_WARN_DAYS:
+        alert("富途授权即将到期",
+              f"refresh_token 将在 {tk['expires_at']} 失效（剩 {left:.1f} 天）。\n"
+              "请在电脑上运行：.venv\\Scripts\\python.exe -X utf8 tools\\futu_auth.py",
+              "danger" if left <= 1 else "warn")
+
+
+def discipline_check() -> None:
+    try:
+        d = get_json("/api/discipline", 180)
+    except Exception as e:
+        log(f"纪律体检取数失败（不阻塞发布）：{e}")
+        return
+    bad = [r for r in d.get("rules") or [] if r.get("status") in ("danger", "warn")]
+    status["discipline"] = d.get("summary")
+    if not bad:
+        log("纪律体检：全部通过")
+        return
+    lines = [f"{'⛔' if r['status'] == 'danger' else '⚠️'} {r['label']}：{r['actual']}（上限 {r['limit']}）"
+             for r in sorted(bad, key=lambda r: r["status"] != "danger")]
+    # 同样的超限每天都推会变成噪音：内容与上次相同就只记日志，变了才推
+    sig = "|".join(f"{r['key']}:{r['status']}" for r in bad)
+    prev = (syncstatus.last_status() or {}).get("discipline_sig")
+    status["discipline_sig"] = sig
+    level = "danger" if any(r["status"] == "danger" for r in bad) else "warn"
+    if sig == prev and datetime.now().weekday() != 0:   # 周一无论如何提醒一次
+        log("纪律体检：超限项与上次相同，今日不重复推送\n  " + "\n  ".join(lines))
+        return
+    alert(f"纪律超限 {len(bad)} 项", "\n".join(lines), level)
+
+
+def plan_audit() -> None:
+    try:
+        from app import plans
+        res = plans.audit()
+    except Exception as e:
+        log(f"计划核对失败（不阻塞）：{e}")
+        return
+    un = res["new_unplanned"]
+    status["plan_audit"] = {"new": len(res["new"]), "unplanned": len(un), "since": res["since"]}
+    log(f"计划核对：新成交 {len(res['new'])} 笔，计划外 {len(un)} 笔（追踪起点 {res['since']}）")
+    if un:
+        body = "\n".join(f"{r['occurred_at'][:16]} {r['trade_type']} {r['symbol']} {r['amount']:,.2f} {r['ccy']}"
+                         for r in un[:15])
+        alert(f"计划外成交 {len(un)} 笔", body + "\n（成交前 3 天内没有做过模拟/纪律预检）", "warn")
+
+
+def data_pack() -> bool:
+    """收尾四件套：WAL 落盘 → 表快照 → manifest → 校验。任何一步不过就不提交。"""
+    try:
+        c = sqlite3.connect(ROOT / "data" / "st.db")
+        c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        c.close()
+    except Exception as e:
+        log(f"WAL checkpoint 失败：{e}")
+        return False
+    for script in ("export_data_pack.py", "manifest_data.py", "verify_data.py"):
+        rc, out = run([PY, "-X", "utf8", f"tools/{script}"], 300)
+        if rc != 0:
+            return False
+    # 口径不变量测试（纯本地、几秒钟）：改坏了就不提交
+    rc, out = run([PY, "-X", "utf8", "-m", "unittest", "discover", "-s", "tests"], 300)
+    tail = (out.strip().splitlines() or [""])[-1]
+    log(f"  不变量测试：{tail}")
+    return rc == 0
+
+
 def main() -> int:
+    global NOTIFY, status
     ap = argparse.ArgumentParser()
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--no-push", action="store_true")
+    ap.add_argument("--no-notify", action="store_true")
     ap.add_argument("--since", default=os.environ.get("ST_SYNC_SINCE", "2024-08-01"))
     args = ap.parse_args()
+    NOTIFY = not args.no_notify and not args.dry_run
 
+    prev = syncstatus.last_status() or {}
+    status = {"started": datetime.now().isoformat(timespec="seconds"), "ok": False,
+              "last_ok_at": prev.get("last_ok_at") or (prev.get("finished") if prev.get("ok") else None)}
     log(f"开始每日同步{'（dry-run）' if args.dry_run else ''}")
-    status = {"started": datetime.now().isoformat(timespec="seconds"), "ok": False}
+
+    # 0. 授权有效期
+    check_token()
 
     # 1. 拉取
     rc, out = run([PY, "-X", "utf8", "tools/futu_collect.py", "--since", args.since], 420)
+    if rc == 3 or "TOKEN_EXPIRED" in out:
+        return fail("token_expired", "富途 refresh_token 已失效，今天没有拉到数据，也没有发布。",
+                    "在电脑上运行 .venv\\Scripts\\python.exe -X utf8 tools\\futu_auth.py 重新授权，再手动跑一次本脚本")
     if rc != 0:
-        log("采集失败（通常是 OAuth token 过期），本次不动数据、不发布")
-        status["error"] = "collect_failed"
-        (STATE / "last_status.json").write_text(json.dumps(status, ensure_ascii=False), encoding="utf-8")
-        return 1
+        return fail("collect_failed", "富途接口采集失败（网络或接口异常），本次不动数据、不发布。",
+                    "先跑 tools/futu_collect.py --check 看具体报错")
 
-    # 2. 入账
-    if args.dry_run:
-        rc, _ = run([PY, "-X", "utf8", "tools/update_from_api.py", "--dry-run"], 180)
-        if rc != 0:
-            status["error"] = "merge_dry_failed"
-            return 1
-    else:
-        rc, _ = run([PY, "-X", "utf8", "tools/update_from_api.py"], 180)
-        if rc != 0:
-            log("入账失败，停止")
-            status["error"] = "merge_failed"
-            (STATE / "last_status.json").write_text(json.dumps(status, ensure_ascii=False), encoding="utf-8")
-            return 1
+    # 2. 入账（认不出的流水进隔离区，不阻塞）
+    rc, out = run([PY, "-X", "utf8", "tools/update_from_api.py"] + (["--dry-run"] if args.dry_run else []), 180)
+    if rc != 0:
+        return fail("merge_failed", "流水/持仓入账脚本报错，已停止（数据库未发布）。",
+                    "看日志末尾的报错行；修复后手动重跑")
+    m = re.search(r"隔离区：新增 (\d+) 行，未处理合计 (\d+) 行", out)
+    if m:
+        status["pending_flows"] = int(m.group(2))
+        if int(m.group(1)) and not args.dry_run:
+            alert(f"有 {m.group(1)} 行券商流水类型未识别",
+                  f"已放进隔离区（cash_flows_pending，未处理合计 {m.group(2)} 行），其余流水照常入账。\n"
+                  "确认类型后把它加进 tools/update_from_api.py 的 TYPE_MAP，再重跑同步即可自动补记。", "warn")
     if args.dry_run:
         log("dry-run 结束，未写库、未发布")
         return 0
 
-    # 3-4. 服务 + 导出
+    # 3. 计划 vs 实际
+    plan_audit()
+
+    # 4-5. 服务 + 纪律
     if not ensure_service():
-        status["error"] = "server_down"
-        return 1
+        return fail("server_down", "本机 8300 服务起不来，无法导出静态站。", "看 data/logs/server.err.log")
+    discipline_check()
+
+    # 6. 导出（先把「本次成功」写进状态，快照里的状态灯才是新的；后面任何一步失败都会覆盖它）
+    status.update({"ok": True, "last_ok_at": datetime.now().isoformat(timespec="seconds"), "phase": "exporting"})
+    save_status()
     rc, out = run([PY, "-X", "utf8", "tools/export_static.py", "--universe-limit", "65"], 900)
     if rc != 0 or "失败 0 个" not in out:
-        log("导出不完整，停止（不发布）")
-        status["error"] = "export_failed"
-        (STATE / "last_status.json").write_text(json.dumps(status, ensure_ascii=False), encoding="utf-8")
-        return 1
+        status["last_ok_at"] = (prev.get("last_ok_at") or None)
+        return fail("export_failed", "静态站导出不完整，未发布。", "看日志里 fail 开头的接口")
+    run([PY, "-X", "utf8", "tools/gen_numbers.py"], 120)   # NUMBERS.md：文档里「当前数字」的唯一出处
 
-    # 5. 脱敏
+    # 7. 脱敏
     rc, out = run([PY, "-X", "utf8", "tools/redact_audit.py"], 300)
     if rc != 0 or "PASS" not in out:
-        log("脱敏扫描未通过，停止（不发布）")
-        status["error"] = "redact_failed"
-        (STATE / "last_status.json").write_text(json.dumps(status, ensure_ascii=False), encoding="utf-8")
-        return 1
+        status["last_ok_at"] = (prev.get("last_ok_at") or None)
+        return fail("redact_failed", "脱敏扫描未通过，未发布（可能有姓名/账号进了导出数据）。",
+                    "跑 tools/redact_audit.py 看命中项")
 
-    # 6. 公开镜像
+    # 8. 公开镜像
     rc, _ = run([PY, "-X", "utf8", "tools/publish_public.py"], 300)
     if rc != 0:
-        log("公开镜像生成失败，停止")
-        status["error"] = "publish_failed"
-        return 1
+        status["last_ok_at"] = (prev.get("last_ok_at") or None)
+        return fail("publish_failed", "公开镜像生成失败，未发布。")
 
-    # 7. 双仓库提交推送
+    # 9. 数据收尾
+    if not data_pack():
+        return fail("datapack_failed", "表快照 / 数据清单校验未通过，未提交。", "跑 tools/verify_data.py 看差异")
+
+    # 10. 双仓库提交推送
     if not args.no_push:
         d = datetime.now().strftime("%Y-%m-%d %H:%M")
         for repo, msg in ((ROOT, f"sync: futu daily update {d}"),
@@ -158,18 +323,18 @@ def main() -> int:
             rc, out = run([GIT, "-C", repo, "commit", "-m", msg], 300)
             if "nothing to commit" in out or "无需提交" in out:
                 log(f"{repo.name}：没有变化，不提交")
-            run([GIT, "-C", repo, "push"], 300)
+            rc, out = run([GIT, "-C", repo, "push"], 300)
+            if rc != 0:
+                return fail("push_failed", f"{repo.name} 推送失败，本地已提交但线上未更新。",
+                            "检查网络 / gh auth status，然后在该仓库手动 git push")
         log("已推送到 GitHub，Pages 约 60–90 秒后生效")
 
     # 收尾状态
     try:
-        sys.path.insert(0, str(ROOT))
-        from app import db, metrics  # noqa: E402
-        r = metrics.key_metrics().get("recon") or {}
-        snap = r.get("positions_snapshot")
+        r = get_json("/api/metrics", 180).get("recon") or {}
+        from app import db  # noqa: E402
         status.update({
-            "ok": True,
-            "positions_snapshot": snap,
+            "positions_snapshot": r.get("positions_snapshot"),
             "cash_broker_usd": r.get("cash_broker_usd"),
             "mv_broker": r.get("mv_broker"),
             "cash_gap": r.get("cash_gap"),
@@ -178,8 +343,9 @@ def main() -> int:
         })
     except Exception as e:  # 状态写失败不影响同步本身
         log(f"状态汇总失败：{e}")
+    status.pop("phase", None)
     status["finished"] = datetime.now().isoformat(timespec="seconds")
-    (STATE / "last_status.json").write_text(json.dumps(status, ensure_ascii=False, indent=1), encoding="utf-8")
+    save_status()
     log(f"完成：快照 {status.get('positions_snapshot')}，现金 {status.get('cash_broker_usd')}，"
         f"市值 {status.get('mv_broker')}，现金差 {status.get('cash_gap')}")
     return 0

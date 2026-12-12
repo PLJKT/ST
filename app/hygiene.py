@@ -90,7 +90,10 @@ def _scan_positions() -> list[dict]:
         quality, note = "ok", ""
         if qty is None or qty <= 0:
             quality, note = "reject", "数量 ≤ 0（负数量/零数量）"
-        elif cost is None or cost <= 0:
+        elif cost is not None and cost < 0:
+            # 富途在「累计已实现收益 > 剩余持仓成本」时给出负成本价，这是券商原始口径，不是缺数据
+            quality, note = "ok", "券商负成本价（累计已实现 > 剩余成本）"
+        elif cost is None or cost == 0:
             if abs(qty) < 1:
                 quality, note = "reject", "碎股残值（<1 股且无成本）"
             else:

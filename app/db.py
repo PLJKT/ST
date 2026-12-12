@@ -185,6 +185,28 @@ CREATE TABLE IF NOT EXISTS poems_mf(
   units REAL, nav REAL, value REAL, ccy TEXT
 );
 
+-- 隔离区：API 流水里映射不到台账类型 / 余额解析失败的行，先留档等人工确认，不阻塞其余入账
+CREATE TABLE IF NOT EXISTS cash_flows_pending(
+  id TEXT PRIMARY KEY,
+  account_id TEXT, transaction_name TEXT, reason TEXT,
+  symbol TEXT, amount TEXT, balance TEXT, occurred_at TEXT,
+  raw TEXT, first_seen TEXT, resolved INTEGER DEFAULT 0
+);
+
+-- 下单前的计划：每次「模拟 / 预检」都记一笔，用来判断成交是不是计划内
+CREATE TABLE IF NOT EXISTS plan_log(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  created_at TEXT, account_id TEXT, symbol TEXT, side TEXT, qty REAL,
+  source TEXT, verdict TEXT, note TEXT
+);
+
+-- 成交 × 计划 核对结果（每日同步写入）
+CREATE TABLE IF NOT EXISTS trade_plan_audit(
+  cash_flow_id TEXT PRIMARY KEY,
+  account_id TEXT, symbol TEXT, trade_type TEXT, amount REAL, ccy TEXT,
+  occurred_at TEXT, planned INTEGER, plan_id INTEGER, checked_at TEXT
+);
+
 CREATE INDEX IF NOT EXISTS idx_trade_events_account ON trade_events(account_id, occurred_at);
 CREATE INDEX IF NOT EXISTS idx_positions_account ON positions(account_id);
 CREATE INDEX IF NOT EXISTS idx_closed_account ON closed_trades(account_id, close_date);
@@ -219,6 +241,10 @@ def init_db() -> None:
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} TEXT")
                 except sqlite3.OperationalError:
                     pass  # 列已存在
+        try:  # 计划的参数摘要（持有期 / 止损 / 止盈 / 胜率 / 期望），2026-12-12 加
+            conn.execute("ALTER TABLE plan_log ADD COLUMN note TEXT")
+        except sqlite3.OperationalError:
+            pass
 
 
 def query(sql: str, params: Iterable[Any] = ()) -> list[dict]:

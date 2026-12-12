@@ -47,6 +47,9 @@ PLAIN = [
     "hygiene",
     "insights",
     "discipline",
+    "attribution",
+    "plans",
+    "sync/status",
     "risk",
     "metrics",
     "story",
@@ -197,6 +200,7 @@ def main() -> int:
     print("[6/6] 静态资源")
     shutil.copy2(WEB / "style.css", OUT / "style.css")
     shutil.copy2(WEB / "app.js", OUT / "app.js")
+    shutil.copy2(WEB / "odds.js", OUT / "odds.js")
     shutil.copy2(WEB / "echarts.min.js", OUT / "echarts.min.js")
     shutil.copy2(TOOLS / "static_shim.js", OUT / "static-shim.js")
 

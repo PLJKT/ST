@@ -167,9 +167,6 @@ def main() -> int:
     for row in search_rows:
         row["name_cn"] = cn_names.get(str(row.get("symbol") or ""), "")
 
-    (OUT / "search-index.json").write_text(redact_dump(search_rows), encoding="utf-8")
-    print(f"  ok  search-index.json ({len(search_rows)} 条)")
-
     print("[5/6] 个股详情（持仓 + 观察池 + 股票池前 N）")
     targets: dict[str, str] = {}
 
@@ -196,6 +193,28 @@ def main() -> int:
     for sym, mk in targets.items():
         grab(f"info?symbol={quote(sym)}&market_code={mk}")
         grab(f"history?symbol={quote(sym)}&market_code={mk}&period=1y&interval=1d")
+
+    # 持仓与观察池也要能在静态站搜到：否则线上搜不到自己的票，单票详情和多空胜率打不开
+    mk_name = {str(r.get("market")): (r.get("market_name") or r.get("market"))
+               for r in search_rows if r.get("market")}
+    known = {(str(r.get("symbol") or ""), str(r.get("market") or "")) for r in search_rows}
+    for src in (pos, watch):
+        if not isinstance(src, list):
+            continue
+        for row in src:
+            sym, mk = (row or {}).get("symbol"), (row or {}).get("market")
+            if not sym or not mk or (str(sym), str(mk)) in known:
+                continue
+            known.add((str(sym), str(mk)))
+            nm = (row or {}).get("name") or str(sym)
+            search_rows.append({
+                "symbol": sym, "shortname": nm, "name": nm, "market": mk,
+                "market_name": mk_name.get(str(mk), mk), "tradable": True,
+                "name_cn": cn_names.get(str(sym), ""),
+            })
+
+    (OUT / "search-index.json").write_text(redact_dump(search_rows), encoding="utf-8")
+    print(f"  ok  search-index.json ({len(search_rows)} 条)")
 
     print("[6/6] 静态资源")
     shutil.copy2(WEB / "style.css", OUT / "style.css")

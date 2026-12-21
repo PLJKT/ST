@@ -4,6 +4,9 @@ import csv
 import io
 import json
 import math
+import re
+import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any, Optional
@@ -560,6 +563,55 @@ def prices_refresh():
     res = market.refresh(pairs)
     return _json_safe({"refreshed": len(res), "at": market.now_iso(),
                        "failed": [x for x in res if not x.get("ok")]})
+
+
+@app.post("/api/sync/futu")
+def sync_futu():
+    """点「刷新行情」时先连富途采集最新流水/持仓并入账，再由前端刷新行情。
+
+    只做采集 + 入账，不跑静态站导出 / 发布 / 推送（那是每日定时链的职责）。
+    """
+    tk = syncstatus.token_info()
+    if not tk.get("found"):
+        raise HTTPException(401, detail={"error": "token_missing",
+                                         "message": "未找到富途授权文件，先跑 tools/futu_auth.py 重新授权"})
+
+    def _run(script: str, args: list[str], timeout: int) -> tuple[int, str]:
+        p = subprocess.run(
+            [sys.executable, "-X", "utf8", str(config.ROOT / "tools" / script), *args],
+            cwd=config.ROOT, capture_output=True, text=True, encoding="utf-8", timeout=timeout)
+        return p.returncode, (p.stdout or "") + (p.stderr or "")
+
+    try:
+        rc, out = _run("futu_collect.py", ["--since", "2024-08-01"], 420)
+    except subprocess.TimeoutExpired:
+        raise HTTPException(504, detail={"error": "collect_timeout", "message": "富途采集超时（7 分钟）"})
+    if rc == 3 or "TOKEN_EXPIRED" in out:
+        raise HTTPException(401, detail={"error": "token_expired",
+                                        "message": "富途授权已失效，请重新授权"})
+    if rc != 0:
+        raise HTTPException(502, detail={"error": "collect_failed",
+                                        "message": out.strip()[-300:]})
+
+    try:
+        rc, out2 = _run("update_from_api.py", [], 180)
+    except subprocess.TimeoutExpired:
+        raise HTTPException(504, detail={"error": "merge_timeout", "message": "入账超时（3 分钟）"})
+    if rc != 0:
+        raise HTTPException(502, detail={"error": "merge_failed",
+                                        "message": out2.strip()[-300:]})
+
+    m = re.search(r"已写入：流水 (\d+) 行 / 持仓 (\d+) 只 / 快照 (\S+)", out2)
+    q = re.search(r"隔离区：新增 (\d+) 行，未处理合计 (\d+) 行", out2)
+    return _json_safe({
+        "ok": True,
+        "flows": int(m.group(1)) if m else None,
+        "positions": int(m.group(2)) if m else None,
+        "snapshot": m.group(3) if m else None,
+        "quarantine_new": int(q.group(1)) if q else 0,
+        "quarantine_open": int(q.group(2)) if q else 0,
+        "token_days_left": tk.get("days_left"),
+    })
 
 
 @app.get("/api/prices/closes")

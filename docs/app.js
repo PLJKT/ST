@@ -111,10 +111,21 @@ $$("#posTable th.sortable").forEach(th => th.addEventListener("click", () => {
 
 /* ============ 组合 ============ */
 async function loadPortfolio(refresh = false) {
-  setStatus(refresh ? "刷新行情…" : "载入…");
+  setStatus(refresh ? "连接富途并更新…" : "载入…");
   banner("");
   if (refresh) {
-    // 强刷：跳过服务端 5 分钟缓存，重新向 Yahoo 拉一遍持仓报价；静态站会返回 501，忽略即可
+    // 先连富途：采集最新流水/持仓并入账；静态站没有该接口，返回 501 直接忽略
+    try {
+      const r = await api("/api/sync/futu", { method: "POST" });
+      if (r.quarantine_open) {
+        banner(`有 ${r.quarantine_open} 行流水在隔离区待确认，其余已入账。`);
+      } else if (r.flows) {
+        banner(`富途已更新：入账 ${r.flows} 行流水，快照 ${r.snapshot}。`);
+      }
+    } catch (e) {
+      banner("富途更新未成功：" + e.message);
+    }
+    // 再强刷报价：跳过服务端 5 分钟缓存，重新向 Yahoo 拉一遍持仓报价；静态站会返回 501，忽略即可
     try { await api("/api/prices/refresh", { method: "POST" }); } catch (e) { /* 忽略 */ }
   }
   try {

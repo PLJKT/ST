@@ -17,8 +17,8 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from . import (attribution, config, db, discipline, edit, hygiene, insights, market, metrics,
-               plans, poems, poems_sg, portfolio, risk, screener, seed, statement, story,
-               syncstatus)
+               plans, poems, poems_sg, portfolio, reviews, risk, screener, seed, statement, story,
+               suspension, syncstatus)
 
 def _fix_nonfinite(obj):
     """把 NaN / ±Inf 变成 null。
@@ -473,6 +473,45 @@ def sync_status():
     return _json_safe(syncstatus.status())
 
 
+class SuspendBody(BaseModel):
+    symbol: str
+    market: Optional[str] = ""
+    since: Optional[str] = ""
+    note: Optional[str] = ""
+    active: bool = True
+
+
+@app.get("/api/suspensions")
+def suspensions_list():
+    return _json_safe(suspension.list_all())
+
+
+@app.post("/api/suspensions")
+def suspensions_mark(body: SuspendBody):
+    """手动标记 / 解除停牌（复牌后 active=false）。"""
+    return _json_safe(suspension.mark(body.symbol, body.market or "", body.since or "", body.note or "", body.active))
+
+
+@app.post("/api/suspensions/scan")
+def suspensions_scan():
+    """自动识别：在场持仓价格连续 ≥10 个交易日不动 → 标记疑似停牌（每日同步调用）。"""
+    return _json_safe(suspension.scan())
+
+
+@app.get("/api/reviews")
+def reviews_view():
+    """自动复盘：最近成交逐笔复盘 + 近 7 / 30 天汇总 + FIFO 核对。"""
+    return _json_safe(reviews.summary())
+
+
+@app.post("/api/reviews/run")
+def reviews_run():
+    """对还没复盘的富途成交补复盘（每日同步在 FIFO 重建后调用）。"""
+    res = reviews.run()
+    return _json_safe({"new": len(res.get("new") or []), "note": res.get("note"),
+                       "reviewed_total": res.get("reviewed_total"), "week": reviews.digest(7)})
+
+
 @app.get("/api/attribution")
 def attribution_view():
     return _json_safe(attribution.report())
@@ -583,9 +622,9 @@ def sync_futu():
         return p.returncode, (p.stdout or "") + (p.stderr or "")
 
     try:
-        rc, out = _run("futu_collect.py", ["--since", "2024-08-01"], 420)
+        rc, out = _run("futu_collect.py", ["--since", "2024-08-01"], 600)
     except subprocess.TimeoutExpired:
-        raise HTTPException(504, detail={"error": "collect_timeout", "message": "富途采集超时（7 分钟）"})
+        raise HTTPException(504, detail={"error": "collect_timeout", "message": "富途采集超时（10 分钟）"})
     if rc == 3 or "TOKEN_EXPIRED" in out:
         raise HTTPException(401, detail={"error": "token_expired",
                                         "message": "富途授权已失效，请重新授权"})

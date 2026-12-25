@@ -1,8 +1,8 @@
 {
-  "generated_at": "2026-12-23T07:33:34+07:00",
+  "generated_at": "2026-12-25T07:33:06+07:00",
   "readonly": true,
   "source": "ST v5 /api/* snapshot",
   "base": "http://127.0.0.1:8300",
-  "files": 199,
+  "files": 201,
   "failed": []
 }

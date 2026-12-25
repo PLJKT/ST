@@ -196,6 +196,9 @@ function renderAccounts(ov) {
     if (a.status !== "closed") {
       rows.push(`<div><span>持仓市值（实时）</span><b>${moneyB(a.positions_usd)}</b></div>`);
       rows.push(`<div><span>现金（券商期末）</span><b class="${signCls(a.cash_usd)}">${moneyB(a.cash_usd)}</b></div>`);
+      if (a.suspended_usd) {
+        rows.push(`<div><span title="停牌期间卖不掉，不计入可交易权益">停牌持仓 ${(a.suspended_symbols || []).join("、")}</span><b class="down">${moneyB(a.suspended_usd)}</b></div>`);
+      }
       if (a.other_assets_usd) {
         rows.push(`<div><span title="${a.other_assets_note || ""}">货基 + 待交收</span><b>${moneyB(a.other_assets_usd)}</b></div>`);
       }
@@ -340,7 +343,7 @@ function renderPositions(rows) {
             ? `<span class="tag stale">台账价</span>` : `<span class="tag">无价</span>`;
     html += `<tr>
       <td>${r.account_name || r.account}</td>
-      <td class="sym">${r.symbol || "—"}</td>
+      <td class="sym">${r.symbol || "—"}${r.suspended ? ` <span class="chip danger tag-mini" title="${(r.suspend_note || "").replace(/"/g, "&quot;")}">停牌 ${r.suspended_since || ""}</span>` : ""}</td>
       <td>${r.name || (r.source === "manual" ? "手工录入" : '<span class="muted">台账未记名</span>')}</td>
       <td>${r.market}</td>
       <td>${r.side === "SHORT" ? '<span class="down">空</span>' : "多"}</td>
@@ -641,6 +644,7 @@ async function showSymbol(symbol, marketCode) {
     $("#simOut").textContent = eligible.length ? "" : "没有活跃账户能交易该市场";
     state.symInfo = info;
     state.symBars = [];
+    if (!state.suspensions) state.suspensions = await api("/api/suspensions").catch(() => []);
     $("#oddsHint").textContent = "载入行情…";
     const hist = await api(`/api/history?symbol=${encodeURIComponent(symbol)}&market_code=${marketCode}&period=1y&interval=1d`);
     renderSymbolChart(hist.bars || []);
@@ -673,7 +677,8 @@ const ODDS = { side: "LONG", op: null };
 
 function initOdds() {
   const s = state.symbol;
-  ODDS.op = Odds.operability(s.market, state.accounts, state.symInfo, s.symbol);
+  const halt = (state.suspensions || []).find(x => x.active && x.symbol === String(s.symbol).toUpperCase().replace(/\.(JK|HK|SS|SZ)$/, ""));
+  ODDS.op = Odds.operability(s.market, state.accounts, { ...(state.symInfo || {}), suspended: halt || null }, s.symbol);
   $$("#oddsSide button").forEach(b => {
     const o = ODDS.op[b.dataset.side === "LONG" ? "long" : "short"];
     // 参考市场两边都能看（仅参考）；做空不可操作时禁用按钮，理由放在 title 和下方提示里
@@ -1677,6 +1682,14 @@ function renderAlerts(disc, sync, plan, meta) {
         <a class="a-link" href="#" data-goview="analysis">查看纪律检查 →</a></div>`);
     }
   }
+  // 2b) 停牌持仓：按最后价记账，但卖不掉
+  if (disc && disc.suspended && disc.suspended.length) {
+    const tot = disc.equity_total || 0, h = disc.suspended_usd || 0;
+    const sc = [0, 0.5, 1].map(k => `${k * 100}% → ${money(tot - h * (1 - k))}`).join(" · ");
+    rows.push(`<div class="alert-row warn"><span class="a-title">停牌持仓</span>
+      <div class="a-items">${disc.suspended.map(s => chip(`${s.symbol} 自 ${s.since || "?"} · ${money(s.value_usd)}`, "danger")).join("")}
+      ${chip(`复牌估值情景（总权益）：${sc}`, "info")}${chip(`纪律检查按可交易权益 ${money(disc.equity)} 计`, "info")}</div></div>`);
+  }
   // 3) 计划外交易
   if (plan && plan.unplanned) {
     rows.push(`<div class="alert-row warn"><span class="a-title">计划外成交 ${plan.unplanned} 笔</span>
@@ -1696,9 +1709,9 @@ function renderAlerts(disc, sync, plan, meta) {
 async function loadAttribution() {
   $("#attrHint").textContent = "计算中…（首次需拉指数行情，约 10–30 秒）";
   try {
-    const [a, p] = await Promise.all([api("/api/attribution"), api("/api/plans").catch(() => null)]);
+    const [a, rv] = await Promise.all([api("/api/attribution"), api("/api/reviews").catch(() => null)]);
     renderAttribution(a);
-    renderPlans(p);
+    renderReviews(rv);
     $("#attrHint").textContent = "更新于 " + (a.as_of || "").slice(0, 16).replace("T", " ");
   } catch (e) {
     $("#attrHint").textContent = "载入失败：" + e.message;
@@ -1775,6 +1788,40 @@ function renderAttribution(a) {
       ` 股票部分年化波动 ${d.stock_vol_annual == null ? "—" : (d.stock_vol_annual * 100).toFixed(1) + "%"}` +
       `（IHSG ${d.ihsg_vol_annual == null ? "—" : (d.ihsg_vol_annual * 100).toFixed(1) + "%"}），beta ${d.beta_ihsg ?? "—"}。` + (d.note ? " " + d.note : "");
   } else { $("#idNote").textContent = "印尼仓位计算失败：" + d.error; }
+}
+
+const ACTION_CLS = { "开多": "ok", "加多": "ok", "开空": "danger", "加空": "danger", "反手空": "danger", "反手多": "ok" };
+function renderReviews(rv) {
+  if (!rv) { $("#planHint").textContent = "—"; $("#planTable").innerHTML = ""; $("#reviewKpis").innerHTML = ""; return; }
+  const wk = rv.week || {}, mo = rv.month || {}, f = rv.fifo || {};
+  const vtxt = { positive: "正期望", negative: "负期望", flat: "不显著" };
+  const vcls = { positive: "ok", negative: "danger", flat: "warn" };
+  const vs = o => Object.entries(o.verdicts || {}).map(([k, v]) => `${vtxt[k] || k} ${v}`).join(" · ") || "—";
+  const fl = o => Object.entries(o.flags || {}).sort((a, b) => b[1] - a[1]).map(([k, v]) => `${k} ${v}`).join(" · ") || "无";
+  $("#planHint").textContent = `已复盘 ${rv.total} 笔` + (f.fills ? ` · 富途逐笔成交 ${f.fills} 笔（${(f.first_fill || "").slice(0, 10)} 起）` : " · 尚无逐笔成交数据（下次同步起采集）")
+    + (f.position_diffs && Object.keys(f.position_diffs).length ? ` · ⚠️ FIFO 与券商持仓差 ${Object.keys(f.position_diffs).join("、")}` : "");
+  const kp = [
+    ["近 7 天成交", `${wk.trades || 0} 笔`, `开/加 ${wk.opens || 0} · 减/平 ${wk.closes || 0}`, ""],
+    ["开仓时模型判定（7 天）", vs(wk), "负期望下单越少越好", ""],
+    ["已实现（7 天）", signed2(wk.realized_pnl || 0), wk.close_win_rate == null ? "无平仓" : `平仓胜率 ${(wk.close_win_rate * 100).toFixed(0)}%`, signCls(wk.realized_pnl)],
+    ["标记（7 天）", fl(wk), "", ""],
+    ["近 30 天", `${mo.trades || 0} 笔 · 已实现 ${signed2(mo.realized_pnl || 0)}`, vs(mo), signCls(mo.realized_pnl)],
+    ["计划内（30 天）", `${mo.planned || 0} / ${mo.opens || 0}`, "开/加仓前 3 天做过模拟或记计划", ""],
+  ];
+  $("#reviewKpis").innerHTML = kp.map(([k, v, s, cls]) => `<div class="kpi"><div class="k">${k}</div><div class="v ${cls}">${v}</div><div class="s">${s}</div></div>`).join("");
+  const r = rv.recent || [];
+  $("#planTable").innerHTML = r.length ? `<thead><tr><th>时间</th><th>代码</th><th>动作</th><th class="num">数量 @ 价格</th>
+      <th>下单时判定</th><th class="num">止盈先到</th><th class="num">净期望</th><th class="num">已实现</th><th class="num">持有天数</th><th>标记</th></tr></thead><tbody>
+    ${r.map(x => `<tr><td>${(x.filled_at || "").slice(0, 16)}</td><td class="sym">${x.symbol}</td>
+      <td>${chip(x.action || "—", ACTION_CLS[x.action] || "info")}</td>
+      <td class="num">${nf0.format(x.qty || 0)} @ ${num(x.price, 2)}</td>
+      <td>${x.verdict ? chip(vtxt[x.verdict], vcls[x.verdict]) : '<span class="muted">—</span>'}</td>
+      <td class="num">${x.p_win == null ? "—" : (x.p_win * 100).toFixed(1) + "%"}</td>
+      <td class="num ${signCls(x.ev_net)}">${x.ev_net == null ? "—" : (x.ev_net >= 0 ? "+" : "") + (x.ev_net * 100).toFixed(2) + "%"}</td>
+      <td class="num ${signCls(x.realized_pnl)}">${x.realized_pnl == null ? "—" : signed2(x.realized_pnl)}</td>
+      <td class="num">${x.holding_days == null ? "—" : x.holding_days}</td>
+      <td>${(x.flags || []).map(t => chip(t, t === "计划外" ? "info" : "warn")).join("")}${x.note ? `<span class="muted"> ${x.note}</span>` : ""}</td></tr>`).join("")}</tbody>`
+    : `<tbody><tr><td class="muted">还没有复盘记录：下一次每日同步采集到富途逐笔成交后自动生成</td></tr></tbody>`;
 }
 
 function renderPlans(p) {

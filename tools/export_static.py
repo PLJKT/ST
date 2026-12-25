@@ -47,6 +47,8 @@ PLAIN = [
     "hygiene",
     "insights",
     "discipline",
+    "suspensions",
+    "reviews",
     "attribution",
     "plans",
     "sync/status",

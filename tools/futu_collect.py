@@ -148,7 +148,44 @@ def collect(tok, days, since=None):
         rec["cash_log_pages"] = pages
         rec["cash_log_range"] = [begin, end]
 
+        # 逐笔成交（fills_history）：数量 + 价格 + 时间，FIFO 平仓事件与复盘的原料。
+        # 接口一次最多查 90 天、每页 50 条；失败只记错误，不影响资金流水与持仓。
+        fills = collect_fills(tok, acc_id, begin, end, out)
+        out.setdefault("fills", []).extend(fills)
+        rec["fill_rows"] = len(fills)
+
     return out
+
+
+def collect_fills(tok, acc_id, begin, end, out, markets=("US", "HK")):
+    start = dt.datetime.strptime(begin[:10], "%Y-%m-%d")
+    stop = dt.datetime.strptime(end[:10], "%Y-%m-%d")
+    got = []
+    for mk in markets:
+        w0 = start
+        while w0 < stop:
+            w1 = min(w0 + dt.timedelta(days=89), stop)
+            flag, pages = "", 0
+            while True:
+                p = {"trd_market": mk, "start": us(w0.strftime("%Y-%m-%d")), "end": us(w1.strftime("%Y-%m-%d")),
+                     "page_size": 50}
+                if flag:
+                    p["page_flag"] = flag
+                try:
+                    d = api(f"/api/v1.0/accounts/{acc_id}/fills_history", p, tok=tok).get("d") or {}
+                except RuntimeError as e:
+                    out.setdefault("fill_errors", []).append(f"{acc_id} {mk} {w0:%Y-%m-%d} {str(e)[:120]}")
+                    break
+                for f in d.get("order_fills") or []:
+                    f["_acc"], f["_market"] = acc_id, mk
+                    got.append(f)
+                flag, pages = d.get("page_flag") or "", pages + 1
+                if d.get("completed") or not flag or pages > 200:
+                    break
+                time.sleep(0.3)
+            w0 = w1
+            time.sleep(0.2)
+    return got
 
 
 def summarize(out):
@@ -163,7 +200,12 @@ def summarize(out):
         if a.get("positions"):
             for p in a["positions"]:
                 print(f"    {p['code']:12s} {p['qty']:>8s} @ {p['price']}  市值 {p['market_val']}  浮盈 {p['pl_val']}")
-        print(f"  资金流水 {a.get('cash_log_rows', 0)} 行（{a.get('cash_log_range', ['', ''])[0]} 起）")
+        print(f"  资金流水 {a.get('cash_log_rows', 0)} 行（{a.get('cash_log_range', ['', ''])[0]} 起）"
+              f"  逐笔成交 {a.get('fill_rows', 0)} 笔")
+    if out.get("fill_errors"):
+        print(f"\n逐笔成交采集有 {len(out['fill_errors'])} 处报错（不影响流水与持仓）：")
+        for e in out["fill_errors"][:5]:
+            print("   -", e)
 
     if out["cash_logs"]:
         kinds, ext = {}, {}

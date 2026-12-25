@@ -43,12 +43,16 @@ def build(out: Path) -> dict:
         out.unlink()
     con = sqlite3.connect(out)
     con.executescript(_schema())
-    for table in ("positions", "closed_trades", "trade_events"):
-        for col in ("quality", "quality_note"):
-            try:
-                con.execute(f"ALTER TABLE {table} ADD COLUMN {col} TEXT")
-            except sqlite3.OperationalError:
-                pass
+    # 与 app/db.py init_db() 里的老库补列保持一致（列顺序要和线上库一样，逐行比对才对得上）
+    # 列类型也要一致：无类型列不会把 CSV 里的 "191.36" 转成数字，逐行比对就对不上（12-24 同步因此失败）
+    for table, col in (("positions", "quality TEXT"), ("positions", "quality_note TEXT"),
+                       ("closed_trades", "quality TEXT"), ("closed_trades", "quality_note TEXT"),
+                       ("trade_events", "quality TEXT"), ("trade_events", "quality_note TEXT"),
+                       ("plan_log", "note TEXT"), ("trade_events", "holding_days REAL")):
+        try:
+            con.execute(f"ALTER TABLE {table} ADD COLUMN {col}")
+        except sqlite3.OperationalError:
+            pass
     counts = {}
     for name, info in manifest["tables"].items():
         path = ROOT / info["csv"]

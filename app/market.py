@@ -6,9 +6,18 @@ import time
 from datetime import datetime, timezone
 from typing import Any
 
+import logging
+
 import yfinance as yf
 
 from . import config, db
+
+# yfinance 对查不到的代码会往 stderr 打一行「possibly delisted」，货币基金每次刷新都打，
+# server.err.log 两周涨到 646 KB。这些失败本模块自己会处理（负缓存 + 人工价），不需要它再喊。
+logging.getLogger("yfinance").setLevel(logging.CRITICAL)
+
+NEG_TTL = 6 * 3600          # 查不到价 / 行情的代码，6 小时内不再请求 Yahoo
+_neg: dict[str, float] = {}
 
 _lock = threading.Lock()
 _fx_mem: dict[str, float] = {}
@@ -56,6 +65,11 @@ def _read_cache(sym: str, ttl: int) -> dict | None:
     return row
 
 
+def _neg_hit(key: str) -> bool:
+    t = _neg.get(key)
+    return bool(t and time.time() - t < NEG_TTL)
+
+
 def quote(symbol: str, market: str | None = None, use_cache: bool = True) -> dict:
     sym = resolve(symbol, market)
     if use_cache:
@@ -65,6 +79,16 @@ def quote(symbol: str, market: str | None = None, use_cache: bool = True) -> dic
     mk, ccy = market_of_symbol(sym)
     out: dict[str, Any] = {"symbol": sym, "price": None, "prev_close": None, "ccy": ccy,
                            "market": mk, "as_of": now_iso(), "source": "yahoo", "ok": False}
+    # 有人工价的代码（如 PHILLIPMMF 货币基金，Yahoo 没有这个代码）直接用人工价，不再请求 Yahoo
+    ov = db.one("SELECT * FROM price_overrides WHERE symbol=?", [sym])
+    if ov and ov.get("price") is not None:
+        out.update({"price": float(ov["price"]), "as_of": ov.get("asof") or now_iso(), "source": "manual",
+                    "ok": True, "fetched_at": time.time()})
+        return out
+    if use_cache and _neg_hit("q:" + sym):
+        out["error"] = "近期查询无数据（负缓存）"
+        out["fetched_at"] = time.time()
+        return out
     try:
         t = yf.Ticker(sym)
         fi = t.fast_info
@@ -84,6 +108,8 @@ def quote(symbol: str, market: str | None = None, use_cache: bool = True) -> dic
     except Exception as e:
         out["error"] = repr(e)[:200]
     out["fetched_at"] = time.time()
+    if out["price"] is None:
+        _neg["q:" + sym] = time.time()
     if out["price"] is not None:
         db.replace_into("quotes", {k: out.get(k) for k in
                                    ("symbol", "price", "prev_close", "open", "day_high",
@@ -96,11 +122,16 @@ def history(symbol: str, market: str | None = None, period: str = "6mo", interva
     sym = resolve(symbol, market)
     # yfinance 只认 1mo/3mo 这类写法，前端习惯写 1m/3m，这里统一收口
     period = {"1m": "1mo", "3m": "3mo", "1w": "5d", "1d": "1d"}.get(period, period)
+    nk = f"h:{sym}:{interval}"
+    if _neg_hit(nk):
+        return {"symbol": sym, "bars": [], "error": "no_data", "hint": "近期查询无数据（负缓存，6 小时后重试）"}
     try:
         df = yf.Ticker(sym).history(period=period, interval=interval, auto_adjust=False)
     except Exception as e:
+        _neg[nk] = time.time()
         return {"symbol": sym, "error": repr(e)[:200], "bars": []}
     if df is None or df.empty:
+        _neg[nk] = time.time()
         return {"symbol": sym, "bars": [], "error": "no_data",
                 "hint": f"yfinance 对 {sym} / period={period} 未返回数据"}
     bars = []

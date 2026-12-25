@@ -538,6 +538,32 @@ python tools\publish_public.py --push
 
 停牌提示：末尾连续 ≥5 天开高低收完全相同且等于前收，即警告「疑似停牌或数据源未更新」（2026-12-12 PTPP 已连续 50 天不动）。
 
+### 8.12 停牌状态（2026-12-23，`app/suspension.py`）
+
+- 表 `suspensions`：`source=manual`（有公告依据，`POST /api/suspensions` 标记 / `active=false` 解除）或 `auto`（每日同步 `POST /api/suspensions/scan`：在场持仓末尾连续 ≥10 个交易日开高低收不动；价格恢复跳动只自动解除 auto）。
+- 停牌持仓仍按最后价记账（`equity_usd` 不变），另给 `suspended_usd` / `liquid_equity_usd`；`overview.suspended.scenarios` 给出按最后价 0% / 50% / 100% 复牌的总权益。
+- 纪律检查（`review()` 与预检 `check()`）的分母改用**可交易权益**，敞口剔除停牌行；新增 `suspended` 提示项（status=info，不触发告警）；对停牌代码预检直接 danger。
+- 选股页：停牌代码两个方向都不可下单（数字仅参考）。PTPP 已于 12-23 手动标记：BEI 2026-10-05 起暂停交易（推迟付息，Peng-SPT-00019/BEI.PP3/10-2026）。
+
+### 8.13 富途逐笔成交 → FIFO（2026-12-23，`app/fifo.py`）
+
+- `futu_collect.py` 新增 `fills_history`（每市场 90 天一窗、每页 50 条，失败只记 `fill_errors`，不影响流水/持仓）。
+- `update_from_api.py` 在持仓更新后：`fifo.ingest()` 写 `futu_fills`（按 deal_id 去重）→ `fifo.build()` 全量重建 `trade_events`（source=`futu:fills`，带 `holding_days`）。
+- 只产出分界日（ST 台账事件最后一天，2026-09-17）之后的平仓；期初批次 = 券商现持仓 − 成交净额（成本未知 → 与之配对的平仓记 reject，不编造成本），覆盖到 2024-08-05 时预置迁移随迁的 01519 / AVGO；构造上期末余量与券商持仓一致，`meta.fifo_check.position_diffs` 不为空说明有成交缺失。
+- 盈亏为毛盈亏（费用在交易归因「成本侵蚀」单独算，与 ST 台账事件口径一致）。
+
+### 8.14 自动复盘（2026-12-23，`app/reviews.py` + `app/odds.py`）
+
+- `app/odds.py` 是 `web/odds.js` 的逐行移植（mulberry32、浮点顺序一致），`TestOddsParity` 用 node 校验两边逐位相同。
+- 每日同步 `POST /api/reviews/run`：对 2026-09-18 之后、尚未复盘的成交逐笔推断动作（开/加/减/平/反手），开仓与加仓用**成交日之前**一年日线跑胜率引擎记下判定；减仓与平仓记 FIFO 已实现与持有天数；标记 负期望下单 / 空头加仓 / 杠杆ETF / 杠杆ETF隔夜（持有 ≥0.3 天）/ 计划外（仅开仓类）。`GET /api/reviews` 给最近 40 笔与 7 / 30 天汇总，分析页「交易复盘」展示。
+- 「计划外成交」不再单独推送，改进每周汇总。
+
+### 8.15 告警策略（2026-12-23，`app/alertpolicy.py`）
+
+- 每条纪律规则带 `value / limit_value / hard_value`（赔率、期望为 `lower_is_worse`），跨天保存「生效级别」于 `last_status.json.discipline_state`。
+- 升级须越过阈值再多 10%（期望值用 5 USD 绝对缓冲），降级须回到阈值以内再多 10%；缓冲带内波动级别不变。只有**升级**即时推送；好转与持续超限进**每周汇总**（周一第一次成功同步，或距上次 ≥7 天），汇总还含复盘、停牌、授权剩余天数。上线后第一次运行只建基线不推送。
+- 推送失败等 60 秒重试一次再告警；服务日志在服务重启时按 2 MB 滚动（留 3 份）；富途时间戳快照留 30 天 + 每月第一份，同步日志留 60 天；有人工价的代码不再请求 Yahoo，查不到的代码 6 小时负缓存，yfinance 自身的报错输出已静音。
+
 ---
 
 ## 9. 本地开发流程

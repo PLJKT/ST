@@ -68,8 +68,13 @@ def _level(value, limit, hard=None) -> str:
 def review() -> dict:
     """组合层面的纪律体检。"""
     ov = portfolio.overview("USD", "all")
-    rows = portfolio.position_rows(with_quotes=True)
-    equity = float(ov.get("total_equity_usd") or 0)
+    rows_all = portfolio.position_rows(with_quotes=True)
+    # 停牌持仓卖不掉：不算敞口，也从权益里剔除（可交易权益），否则分母被高估、风险被低估
+    halted = [r for r in rows_all if r.get("suspended")]
+    rows = [r for r in rows_all if not r.get("suspended")]
+    halted_usd = sum(r["value_usd"] or 0 for r in halted)
+    equity_total = float(ov.get("total_equity_usd") or 0)
+    equity = equity_total - halted_usd
     gross = sum(abs(r["value_usd"] or 0) for r in rows)
     top = max(rows, key=lambda r: abs(r["value_usd"] or 0), default=None)
     top_w = (abs(top["value_usd"] or 0) / gross) if top and gross else 0
@@ -86,6 +91,8 @@ def review() -> dict:
         "actual": f"{(worst_risk / equity * 100) if equity else 0:.1f}%"
                   f"（{worst_risk:,.0f} / 权益 {equity:,.0f}，按 10% 止损反推）",
         "status": _level((worst_risk / equity) if equity else 0, RULE["risk_pct"], RULE["risk_pct"] * 3),
+        "value": round((worst_risk / equity) if equity else 0, 4), "limit_value": RULE["risk_pct"],
+        "hard_value": RULE["risk_pct"] * 3,
         "detail": "单笔亏损上限 2%，超过就是把几个仓位捆成一个赌注。",
     })
     rules.append({
@@ -94,6 +101,7 @@ def review() -> dict:
         "limit": "≤30%（50% 硬失效）",
         "actual": f"{top['symbol'] if top else '—'} {top_w * 100:.1f}%",
         "status": _level(top_w, RULE["max_weight"], RULE["hard_weight"]),
+        "value": round(top_w, 4), "limit_value": RULE["max_weight"], "hard_value": RULE["hard_weight"],
         "detail": "单一标的超过 30% 后，组合波动由这一只票决定。",
     })
     ratio = (gross / equity) if equity else 0
@@ -103,6 +111,7 @@ def review() -> dict:
         "limit": "≤2.0x 权益",
         "actual": f"{ratio:.2f}x（敞口 {gross:,.0f} / 权益 {equity:,.0f}）",
         "status": _level(ratio, RULE["max_gross"], RULE["max_gross"] * 1.25),
+        "value": round(ratio, 4), "limit_value": RULE["max_gross"], "hard_value": RULE["max_gross"] * 1.25,
         "detail": "全力加杠杆时，一次 15% 的回撤就会触发追缴。",
     })
     cash = float(ov.get("total_cash_usd") or 0)
@@ -121,6 +130,7 @@ def review() -> dict:
         "limit": "≤10% 敞口",
         "actual": f"{short_share * 100:.1f}%（{short_abs:,.0f}）",
         "status": _level(short_share, RULE["max_short"], RULE["max_short"] * 2),
+        "value": round(short_share, 4), "limit_value": RULE["max_short"], "hard_value": RULE["max_short"] * 2,
         "detail": "空头理论亏损无上限，且保证金要求随股价上涨同步提高。",
     })
     lev_share = (lev_abs / gross) if gross else 0
@@ -130,6 +140,7 @@ def review() -> dict:
         "limit": "≤10% 敞口（建议日内）",
         "actual": f"{lev_share * 100:.1f}%（{lev_abs:,.0f}）",
         "status": _level(lev_share, RULE["max_levered"], RULE["max_levered"] * 3),
+        "value": round(lev_share, 4), "limit_value": RULE["max_levered"], "hard_value": RULE["max_levered"] * 3,
         "detail": "3x 产品每日重置，隔夜与波段持有会被波动衰减吃掉。",
     })
     payoff = hist.get("payoff")
@@ -139,6 +150,7 @@ def review() -> dict:
         "limit": "≥1.0（2:1 更稳）",
         "actual": f"{payoff if payoff is not None else '—'}（均盈 {hist['avg_win']:,.0f} / 均亏 {hist['avg_loss']:,.0f}）",
         "status": "pass" if (payoff or 0) >= 1 else ("warn" if (payoff or 0) >= 0.5 else "danger"),
+        "value": payoff, "limit_value": 1.0, "hard_value": 0.5, "lower_is_worse": True,
         "detail": f"{hist['n']} 笔有日期交易：胜率 {hist['win_rate'] * 100:.0f}%。"
                   "赔率低于 1 时，胜率再高也会被亏损单吃掉。",
     })
@@ -149,13 +161,28 @@ def review() -> dict:
         "limit": ">0",
         "actual": f"{exp:,.2f} USD/笔",
         "status": "pass" if exp > 0 else "danger",
+        "value": exp, "limit_value": 0.0, "hard_value": 0.0, "lower_is_worse": True,
         "detail": "E = 胜率×均盈 − 败率×均亏；为负时做得越多亏得越多。",
     })
+    if halted:
+        names = "、".join(f"{r['symbol']}（自 {r.get('suspended_since') or '?'}）" for r in halted)
+        rules.append({
+            "key": "suspended",
+            "label": "停牌持仓",
+            "limit": "不计入可交易权益与敞口",
+            "actual": f"{names} 按最后价 {halted_usd:,.0f}，占总权益 {(halted_usd / equity_total * 100) if equity_total else 0:.1f}%",
+            "status": "info",
+            "detail": "停牌期间无法卖出，复牌价无法预期；上面各项已按「可交易权益」"
+                      f"{equity:,.0f}（总权益 {equity_total:,.0f} − 停牌 {halted_usd:,.0f}）计算。",
+        })
     summary = {"pass": sum(1 for r in rules if r["status"] == "pass"),
                "warn": sum(1 for r in rules if r["status"] == "warn"),
                "danger": sum(1 for r in rules if r["status"] == "danger")}
     return {"rules": rules, "summary": summary, "history": hist,
-            "equity": equity, "gross": round(gross, 2), "as_of": market.now_iso()}
+            "equity": equity, "equity_total": equity_total, "suspended_usd": round(halted_usd, 2),
+            "suspended": [{"symbol": r["symbol"], "value_usd": r["value_usd"], "since": r.get("suspended_since"),
+                           "note": r.get("suspend_note")} for r in halted],
+            "gross": round(gross, 2), "as_of": market.now_iso()}
 
 
 def check(account: str, symbol: str, side: str = "LONG", qty: float = 0,
@@ -180,8 +207,8 @@ def check(account: str, symbol: str, side: str = "LONG", qty: float = 0,
     notional = abs(portfolio.to_usd(qty * price, ccy, rates) or 0)
 
     ov = portfolio.overview("USD", "all")
-    rows = portfolio.position_rows(with_quotes=True)
-    equity0 = float(ov.get("total_equity_usd") or 0)
+    rows = [r for r in portfolio.position_rows(with_quotes=True) if not r.get("suspended")]
+    equity0 = float(((ov.get("suspended") or {}).get("liquid_equity_usd")) or ov.get("total_equity_usd") or 0)
     gross0 = sum(abs(r["value_usd"] or 0) for r in rows)
     old = 0.0
     if exclude_id:
@@ -190,6 +217,11 @@ def check(account: str, symbol: str, side: str = "LONG", qty: float = 0,
     equity1 = equity0 - old + notional
 
     checks = []
+    from . import suspension
+    halt = suspension.lookup(sym)
+    if halt:
+        checks.append({"level": "danger", "key": "suspended",
+                       "text": f"{sym} 自 {halt.get('since')} 起停牌，当前无法成交（{halt.get('note') or ''}）"})
     # 风险与杠杆都用「当前资本」做分母：新增持仓不扣现金，权益不该被这笔名义额稀释。
     risk = notional * RULE["stop_pct"]
     pct = (risk / equity0) if equity0 else 0

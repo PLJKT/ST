@@ -34,7 +34,7 @@ import subprocess
 import sys
 import time
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -133,6 +133,58 @@ def _stop_listener() -> None:
     time.sleep(3)
 
 
+LOG_ROTATE_BYTES = 2 * 1024 * 1024
+FUTU_KEEP_DAYS = 30
+SYNC_LOG_KEEP_DAYS = 60
+
+
+def rotate_server_logs() -> None:
+    """server.*.log 超过 2 MB 就滚动成 .1/.2/.3（最多留 3 份）。"""
+    for name in ("server.out.log", "server.err.log"):
+        p = STATE / name
+        try:
+            if not p.exists() or p.stat().st_size < LOG_ROTATE_BYTES:
+                continue
+            for i in (3, 2, 1):
+                src = STATE / f"{name}.{i}"
+                if i == 3 and src.exists():
+                    src.unlink()
+                elif src.exists():
+                    src.rename(STATE / f"{name}.{i + 1}")
+            p.rename(STATE / f"{name}.1")
+            log(f"日志滚动：{name} → {name}.1")
+        except OSError as e:
+            log(f"日志滚动跳过 {name}：{e}")
+
+
+def housekeeping() -> None:
+    """富途时间戳快照留最近 30 天 + 每月第一份；同步日志留 60 天。只动本机文件（都不进 Git）。"""
+    removed = 0
+    snaps = sorted((ROOT / "data" / "futu_api").glob("futu_api_*.json"))
+    cutoff = (datetime.now() - timedelta(days=FUTU_KEEP_DAYS)).strftime("%Y%m%d")
+    first_of_month = {}
+    for p in snaps:
+        first_of_month.setdefault(p.name[9:15], p)          # futu_api_YYYYMMDD-… → YYYYMM
+    for p in snaps:
+        day = p.name[9:17]
+        if day < cutoff and first_of_month.get(p.name[9:15]) != p:
+            try:
+                p.unlink()
+                removed += 1
+            except OSError:
+                pass
+    lcut = (datetime.now() - timedelta(days=SYNC_LOG_KEEP_DAYS)).strftime("%Y%m%d")
+    for p in STATE.glob("daily_sync_*.log"):
+        if p.name[11:19] < lcut:
+            try:
+                p.unlink()
+                removed += 1
+            except OSError:
+                pass
+    if removed:
+        log(f"清理本机旧快照/日志 {removed} 个")
+
+
 def ensure_service() -> bool:
     if service_up():
         if not _server_is_stale():
@@ -142,6 +194,7 @@ def ensure_service() -> bool:
         _stop_listener()
     else:
         log("8300 未监听，用当前源码启动")
+    rotate_server_logs()          # 只有服务不在跑时文件才没被占用，Windows 下这时才能改名
     subprocess.Popen([str(PY), "-X", "utf8", "server.py"], cwd=str(ROOT),
                      stdout=open(STATE / "server.out.log", "a", encoding="utf-8"),
                      stderr=open(STATE / "server.err.log", "a", encoding="utf-8"),
@@ -174,28 +227,37 @@ def check_token() -> None:
               "danger" if left <= 1 else "warn")
 
 
-def discipline_check() -> None:
+def discipline_check() -> dict | None:
+    """缓冲带 + 只推变坏（app/alertpolicy.py）。返回体检结果供每周汇总使用。"""
     try:
         d = get_json("/api/discipline", 180)
     except Exception as e:
         log(f"纪律体检取数失败（不阻塞发布）：{e}")
-        return
-    bad = [r for r in d.get("rules") or [] if r.get("status") in ("danger", "warn")]
+        return None
+    from app import alertpolicy
     status["discipline"] = d.get("summary")
-    if not bad:
+    prev = (syncstatus.last_status() or {}).get("discipline_state")
+    ev = alertpolicy.evaluate(d.get("rules") or [], prev)
+    status["discipline_state"] = ev["state"]
+    status.pop("discipline_sig", None)
+    if ev["active"]:
+        log("纪律体检（生效级别）：\n  " + "\n  ".join(alertpolicy.line(r) for r in ev["active"]))
+    else:
         log("纪律体检：全部通过")
-        return
-    lines = [f"{'⛔' if r['status'] == 'danger' else '⚠️'} {r['label']}：{r['actual']}（上限 {r['limit']}）"
-             for r in sorted(bad, key=lambda r: r["status"] != "danger")]
-    # 同样的超限每天都推会变成噪音：内容与上次相同就只记日志，变了才推
-    sig = "|".join(f"{r['key']}:{r['status']}" for r in bad)
-    prev = (syncstatus.last_status() or {}).get("discipline_sig")
-    status["discipline_sig"] = sig
-    level = "danger" if any(r["status"] == "danger" for r in bad) else "warn"
-    if sig == prev and datetime.now().weekday() != 0:   # 周一无论如何提醒一次
-        log("纪律体检：超限项与上次相同，今日不重复推送\n  " + "\n  ".join(lines))
-        return
-    alert(f"纪律超限 {len(bad)} 项", "\n".join(lines), level)
+    if ev["first"]:
+        log("首次按新策略记录纪律状态：只建基线，不推送（持续超限会进每周汇总）")
+    for r in ev["improved"]:
+        log(f"  好转：{r['label']} {r['from']} → {r['to']}（进每周汇总，不单独推送）")
+        status.setdefault("discipline_improved", []).append(f"{r['label']} {r['from']}→{r['to']}")
+    if ev["escalated"]:
+        lvl = "danger" if any(r["to"] == "danger" for r in ev["escalated"]) else "warn"
+        body = "\n".join(f"{alertpolicy.line(r)}  ← 原为 {r['from']}" for r in ev["escalated"])
+        others = [r for r in ev["active"] if r["key"] not in {x["key"] for x in ev["escalated"]}]
+        if others:
+            body += f"\n另有 {len(others)} 项持续超限（见每周汇总）"
+        alert(f"纪律变差 {len(ev['escalated'])} 项", body, lvl)
+    d["_active"] = ev["active"]
+    return d
 
 
 def plan_audit() -> None:
@@ -207,11 +269,82 @@ def plan_audit() -> None:
         return
     un = res["new_unplanned"]
     status["plan_audit"] = {"new": len(res["new"]), "unplanned": len(un), "since": res["since"]}
+    # 不再单独推「计划外成交」：自动复盘（/api/reviews/run）逐笔标记，进每周汇总
     log(f"计划核对：新成交 {len(res['new'])} 笔，计划外 {len(un)} 笔（追踪起点 {res['since']}）")
-    if un:
-        body = "\n".join(f"{r['occurred_at'][:16]} {r['trade_type']} {r['symbol']} {r['amount']:,.2f} {r['ccy']}"
-                         for r in un[:15])
-        alert(f"计划外成交 {len(un)} 笔", body + "\n（成交前 3 天内没有做过模拟/纪律预检）", "warn")
+
+
+def post_json(path: str, timeout: int = 600):
+    req = urllib.request.Request(f"{BASE}{path}", data=b"{}", method="POST",
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def suspension_scan() -> None:
+    try:
+        res = post_json("/api/suspensions/scan", 300)
+    except Exception as e:
+        log(f"停牌扫描失败（不阻塞）：{e}")
+        return
+    act = res.get("active") or []
+    status["suspended"] = [a["symbol"] for a in act]
+    log(f"停牌扫描：在停 {len(act)} 只（{'、'.join(a['symbol'] for a in act) or '无'}），"
+        f"新增 {len(res.get('added') or [])}，解除 {len(res.get('cleared') or [])}")
+    for a in res.get("added") or []:
+        alert(f"{a['symbol']} 疑似停牌", f"{a['note']}\n已从可交易权益与纪律敞口中剔除；确认后可在本机标记为手动停牌并写明公告。", "warn")
+    for s in res.get("cleared") or []:
+        alert(f"{s} 价格恢复跳动", "自动识别的停牌标记已解除。", "info")
+
+
+def review_run() -> None:
+    try:
+        res = post_json("/api/reviews/run", 900)
+    except Exception as e:
+        log(f"自动复盘失败（不阻塞）：{e}")
+        return
+    status["reviews"] = {"new": res.get("new"), "total": res.get("reviewed_total")}
+    log(f"自动复盘：新增 {res.get('new')} 笔（累计 {res.get('reviewed_total')}）" + (f"；{res['note']}" if res.get("note") else ""))
+
+
+def weekly_digest(disc: dict | None) -> None:
+    """周一第一次成功同步（或距上次汇总 ≥7 天）推一次：持续超限、好转、复盘、停牌、授权。"""
+    prev = syncstatus.last_status() or {}
+    last = prev.get("last_digest_at")
+    now = datetime.now()
+    week = (prev.get("discipline_improved_week") or []) + (status.get("discipline_improved") or [])
+    status["discipline_improved_week"] = week[-20:]
+    if last and last[:10] == now.strftime("%Y-%m-%d"):
+        due = False
+    elif now.weekday() == 0:
+        due = True
+    elif last:
+        try:
+            due = (now - datetime.fromisoformat(last[:19])).days >= 7
+        except ValueError:
+            due = True
+    else:
+        due = False
+    if not due:
+        status["last_digest_at"] = last
+        return
+    from app import alertpolicy
+    act = (disc or {}).get("_active") or []
+    parts = ["【纪律】" + ("全部通过" if not act else f"{len(act)} 项超限\n" + "\n".join(alertpolicy.line(r) for r in act))]
+    if week:
+        parts.append("【本周好转】" + "；".join(week))
+    try:
+        rv = get_json("/api/reviews", 180).get("week") or {}
+        if rv.get("trades"):
+            parts.append("【复盘】" + rv.get("text", ""))
+    except Exception as e:
+        log(f"取复盘汇总失败：{e}")
+    if status.get("suspended"):
+        parts.append("【停牌】" + "、".join(status["suspended"]) + "（不计可交易权益）")
+    if status.get("token_days_left") is not None:
+        parts.append(f"【富途授权】剩 {status['token_days_left']:.1f} 天")
+    alert("每周汇总", "\n\n".join(parts), "info")
+    status["last_digest_at"] = now.isoformat(timespec="seconds")
+    status["discipline_improved_week"] = []
 
 
 def data_pack() -> bool:
@@ -247,13 +380,17 @@ def main() -> int:
     prev = syncstatus.last_status() or {}
     status = {"started": datetime.now().isoformat(timespec="seconds"), "ok": False,
               "last_ok_at": prev.get("last_ok_at") or (prev.get("finished") if prev.get("ok") else None)}
+    # 跨天保留的状态：纪律生效级别（缓冲带要用）、上次周汇总时间、本周好转记录
+    for k in ("discipline_state", "last_digest_at", "discipline_improved_week"):
+        if prev.get(k) is not None:
+            status[k] = prev[k]
     log(f"开始每日同步{'（dry-run）' if args.dry_run else ''}")
 
     # 0. 授权有效期
     check_token()
 
     # 1. 拉取
-    rc, out = run([PY, "-X", "utf8", "tools/futu_collect.py", "--since", args.since], 420)
+    rc, out = run([PY, "-X", "utf8", "tools/futu_collect.py", "--since", args.since], 600)   # 多了逐笔成交分页，留足时间
     if rc == 3 or "TOKEN_EXPIRED" in out:
         return fail("token_expired", "富途 refresh_token 已失效，今天没有拉到数据，也没有发布。",
                     "在电脑上运行 .venv\\Scripts\\python.exe -X utf8 tools\\futu_auth.py 重新授权，再手动跑一次本脚本")
@@ -280,10 +417,12 @@ def main() -> int:
     # 3. 计划 vs 实际
     plan_audit()
 
-    # 4-5. 服务 + 纪律
+    # 4-5. 服务 + 停牌扫描 + 自动复盘 + 纪律
     if not ensure_service():
         return fail("server_down", "本机 8300 服务起不来，无法导出静态站。", "看 data/logs/server.err.log")
-    discipline_check()
+    suspension_scan()
+    review_run()
+    disc = discipline_check()
 
     # 6. 导出（先把「本次成功」写进状态，快照里的状态灯才是新的；后面任何一步失败都会覆盖它）
     status.update({"ok": True, "last_ok_at": datetime.now().isoformat(timespec="seconds"), "phase": "exporting"})
@@ -324,8 +463,12 @@ def main() -> int:
             if "nothing to commit" in out or "无需提交" in out:
                 log(f"{repo.name}：没有变化，不提交")
             rc, out = run([GIT, "-C", repo, "push"], 300)
+            if rc != 0:                       # 网络偶发（12-14 就遇到过）：等 60 秒重试一次再告警
+                log(f"{repo.name} 推送失败，60 秒后重试一次")
+                time.sleep(60)
+                rc, out = run([GIT, "-C", repo, "push"], 300)
             if rc != 0:
-                return fail("push_failed", f"{repo.name} 推送失败，本地已提交但线上未更新。",
+                return fail("push_failed", f"{repo.name} 推送失败（已重试），本地已提交但线上未更新。",
                             "检查网络 / gh auth status，然后在该仓库手动 git push")
         log("已推送到 GitHub，Pages 约 60–90 秒后生效")
 
@@ -343,6 +486,8 @@ def main() -> int:
         })
     except Exception as e:  # 状态写失败不影响同步本身
         log(f"状态汇总失败：{e}")
+    weekly_digest(disc)
+    housekeeping()
     status.pop("phase", None)
     status["finished"] = datetime.now().isoformat(timespec="seconds")
     save_status()

@@ -65,7 +65,7 @@ def _dated_items() -> list[dict]:
             "kind": "event", "date": (r["occurred_at"] or "")[:10], "account": r["account_id"],
             "symbol": _symbol_key(r["symbol"]), "market": _market_of(r["symbol"]),
             "ccy": r["ccy"], "pnl_usd": _usd(r["pnl"], r["ccy"], rates),
-            "hold": None, "qty": r.get("qty"),
+            "hold": r.get("holding_days"), "qty": r.get("qty"),
             "notional_usd": abs(_usd((r["qty"] or 0) * (r["price"] or 0), r["ccy"], rates)),
             "side": r.get("side"), "event_type": r.get("event_type"),
         })

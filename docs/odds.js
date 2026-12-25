@@ -55,6 +55,14 @@
       res.long.reasons.push(`没有活跃账户能交易${m.name}`);
     }
     if (market === "ID") res.long.reasons.push("现金户 T+2 交收；每手 100 股");
+    const halt = info && info.suspended;
+    if (halt) {                                     // 停牌：两个方向都不能下单，数字只作参考
+      const why = `停牌中（自 ${halt.since || "?"}）${halt.note ? "：" + halt.note : ""}`;
+      res.long.ok = false; res.long.level = "off"; res.long.reasons.unshift(why);
+      res.short.ok = false; res.short.level = "off"; res.short.reasons.unshift(why);
+      res.short.accounts = [];
+      return res;
+    }
     if (LEVERED.has(sym)) {
       res.long.level = res.long.level === "off" ? "off" : "warn";
       res.long.reasons.push("3 倍杠杆/反向 ETF 每日重置，持有越久越被波动损耗吃掉");

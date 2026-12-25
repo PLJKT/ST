@@ -193,6 +193,30 @@ CREATE TABLE IF NOT EXISTS cash_flows_pending(
   raw TEXT, first_seen TEXT, resolved INTEGER DEFAULT 0
 );
 
+-- 停牌：手动标记（有公告依据）或自动识别（价格连续 ≥10 个交易日不动）。
+-- 停牌持仓仍按最后成交价记账，但不算「可交易权益」，纪律检查的分母与敞口都剔除它。
+CREATE TABLE IF NOT EXISTS suspensions(
+  symbol TEXT PRIMARY KEY,          -- 本地代码（不带 .JK/.HK）
+  market TEXT, since TEXT, source TEXT, note TEXT,
+  active INTEGER DEFAULT 1, updated_at TEXT
+);
+
+-- 富途逐笔成交（fills_history），FIFO 平仓事件与自动复盘的原料
+CREATE TABLE IF NOT EXISTS futu_fills(
+  deal_id TEXT PRIMARY KEY,
+  account_id TEXT, order_id TEXT, code TEXT, symbol TEXT, market TEXT, ccy TEXT,
+  side TEXT, qty REAL, price REAL, filled_at TEXT, status TEXT, raw TEXT
+);
+
+-- 每笔成交的复盘：成交那一刻胜率引擎怎么看、有没有踩纪律、事后结果
+CREATE TABLE IF NOT EXISTS trade_reviews(
+  deal_id TEXT PRIMARY KEY,
+  account_id TEXT, symbol TEXT, market TEXT, filled_at TEXT, action TEXT, side TEXT,
+  qty REAL, price REAL, direction TEXT,
+  verdict TEXT, p_win REAL, p_loss REAL, ev_net REAL, stop REAL, target REAL,
+  flags TEXT, planned INTEGER, realized_pnl REAL, holding_days REAL, note TEXT, reviewed_at TEXT
+);
+
 -- 下单前的计划：每次「模拟 / 预检」都记一笔，用来判断成交是不是计划内
 CREATE TABLE IF NOT EXISTS plan_log(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -243,6 +267,10 @@ def init_db() -> None:
                     pass  # 列已存在
         try:  # 计划的参数摘要（持有期 / 止损 / 止盈 / 胜率 / 期望），2026-12-12 加
             conn.execute("ALTER TABLE plan_log ADD COLUMN note TEXT")
+        except sqlite3.OperationalError:
+            pass
+        try:  # FIFO 平仓事件的持有天数（富途逐笔成交重建），2026-12-23 加
+            conn.execute("ALTER TABLE trade_events ADD COLUMN holding_days REAL")
         except sqlite3.OperationalError:
             pass
 

@@ -278,6 +278,21 @@ def main() -> int:
                 "source": f"futu:api:{src}",
             })
         print("已写入：流水 %d 行 / 持仓 %d 只 / 快照 %s" % (len(new_rows), len(live), generated[:16]))
+        # ── 逐笔成交 → FIFO 平仓事件（要在持仓更新之后：期初批次靠券商现持仓反推）──
+        try:
+            from app import fifo
+            n = fifo.ingest(raw.get("fills") or [])
+            if raw.get("fill_errors"):
+                print(f"逐笔成交采集报错 {len(raw['fill_errors'])} 处（首条：{raw['fill_errors'][0][:100]}）")
+            chk = fifo.build()
+            if chk.get("fills"):
+                print(f"FIFO：成交 {chk['fills']} 笔（{chk['first_fill'][:10]} 起，本次写入 {n}），"
+                      f"分界 {chk['cutoff']} 之后平仓事件 {chk['events_new']} 条（成本未知 {chk['rejected']} 条），"
+                      f"持仓核对差异 {len(chk['position_diffs'])} 只")
+            else:
+                print("FIFO：" + chk.get("note", "无成交数据"))
+        except Exception as e:  # 成交重建失败不阻塞资金流水与持仓入账
+            print(f"FIFO 重建失败（不影响入账）：{type(e).__name__}: {e}")
     else:
         print("（dry-run，未写入）")
     return 0

@@ -3,7 +3,7 @@
 import json
 from collections import defaultdict
 
-from . import config, db, market
+from . import config, db, market, suspension
 
 
 def _fx() -> dict:
@@ -49,6 +49,7 @@ def position_rows(account_id: str | None = None, with_quotes: bool = True,
     pos = db.query(sql, params)
     holdings = db.query("SELECT symbol, name, market, ccy FROM symbol_stats")
     name_by_symbol = {h["symbol"]: h for h in holdings}
+    halted = suspension.active_map()
     rates = _fx()
     rows = []
     for p in pos:
@@ -98,6 +99,10 @@ def position_rows(account_id: str | None = None, with_quotes: bool = True,
             "pnl_usd": to_usd(pnl, p["ccy"], rates) if pnl is not None else None,
             "status": p.get("status"), "legacy": legacy, "source": p.get("source"),
             "note": p.get("note"),
+            # 停牌：仍按最后价记账，但不是可交易资产（纪律检查、可交易权益都剔除）
+            "suspended": bool(sym and suspension._key(sym) in halted),
+            "suspended_since": (halted.get(suspension._key(sym)) or {}).get("since") if sym else None,
+            "suspend_note": (halted.get(suspension._key(sym)) or {}).get("note") if sym else None,
         })
     # 双账户同票标记
     by_key = defaultdict(list)
@@ -134,6 +139,7 @@ def account_summaries() -> list[dict]:
     for aid, a in accounts.items():
         pos = by_acc.get(aid, [])
         pos_val = round(sum(r["value_usd"] or 0 for r in pos), 2)
+        halted_val = round(sum(r["value_usd"] or 0 for r in pos if r.get("suspended")), 2)
         cash_rows = cash_of(aid)
         cash_usd = round(sum(to_usd(c["amount"], c["ccy"], rates) or 0 for c in cash_rows), 2)
         legacy_val = round(sum(r["value_usd"] or 0 for r in legacy_by_acc.get(aid, [])), 2)
@@ -184,6 +190,9 @@ def account_summaries() -> list[dict]:
             "cash_usd": 0.0 if closed else cash_usd,
             "other_assets_usd": other_usd, "other_assets_note": other_note,
             "equity_usd": equity,
+            "suspended_usd": 0.0 if closed else halted_val,
+            "suspended_symbols": [r["symbol"] for r in pos if r.get("suspended")],
+            "liquid_equity_usd": 0.0 if closed else round(equity - halted_val, 2),
             "legacy_positions_usd": legacy_val,
             "legacy_positions_count": len(legacy_by_acc.get(aid, [])),
             "realized_usd": realized_usd, "realized_detail_usd": realized_detail,
@@ -206,6 +215,8 @@ def overview(base: str = "USD", account: str | None = None) -> dict:
     legacy_all = [r for r in position_rows(with_quotes=True, include_legacy=True) if r["legacy"]]
     legacy = legacy_all if scope == "all" else [r for r in legacy_all if r["account"] == scope]
     total_equity = round(sum(a["equity_usd"] for a in accs), 2)
+    total_halted = round(sum(a.get("suspended_usd") or 0 for a in accs), 2)
+    halted_rows = [r for r in rows if r.get("suspended")]
     total_pos = round(sum(a["positions_usd"] for a in accs), 2)
     total_cash = round(sum(a["cash_usd"] for a in accs), 2)
     total_float = round(sum(a["floating_usd"] for a in accs), 2)
@@ -229,6 +240,16 @@ def overview(base: str = "USD", account: str | None = None) -> dict:
         "scope": scope, "base": base,
         "base_rate": round(1.0 / float(rates.get(base) or 1.0), 8),
         "total_equity_usd": total_equity,
+        "suspended": {
+            "value_usd": total_halted,
+            "liquid_equity_usd": round(total_equity - total_halted, 2),
+            "rows": [{"symbol": r["symbol"], "account": r["account"], "qty": r["qty"], "price": r["price"],
+                      "ccy": r["ccy"], "value_usd": r["value_usd"], "since": r.get("suspended_since"),
+                      "note": r.get("suspend_note")} for r in halted_rows],
+            # 复牌价无法预期：按最后价的 0% / 50% / 100% 三种情景给出总权益
+            "scenarios": [{"label": f"{int(k * 100)}%", "equity_usd": round(total_equity - total_halted * (1 - k), 2)}
+                          for k in (0.0, 0.5, 1.0)],
+        },
         "total_positions_usd": total_pos, "total_cash_usd": total_cash,
         "total_floating_usd": total_float,
         "total_realized_usd": realized,
